@@ -6,6 +6,12 @@ This project follows the Doria toolchain CalVer.
 
 ## Unreleased
 
+- VS Code and JetBrains highlight a float literal with an exponent, such as
+  `1e20`, `1E20`, `1.5e-3` or `1.5e+3`, as one number. VS Code left `1e20`
+  unhighlighted and JetBrains split it into a number and a name. An
+  exponent with no digits, such as `1e`
+  or `1.5e-`, is shown as invalid, as the compiler rejects it. Diagnostics
+  for these literals follow the compiler once its pin includes them.
 - Diagnostics follow compiler 8d3c019: a `writable` foreach over a readonly
   collection reports E0201 in the editor, and a promoted constructor
   parameter may be `take writable` to own a writable property.

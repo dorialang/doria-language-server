@@ -1,0 +1,17 @@
+const float AVOGADRO = 6.02214076e23;
+const float32 EPSILON = 1.1920929e-7;
+
+function scaled(float $value = 1.5e+3): float
+{
+    return $value * 1.5e-3;
+}
+
+function main(): void
+{
+    float $large = 1e20;
+    float $upper = 1E20;
+    float32 $narrow = 3.4028235e38;
+    let $inferred = 1e3;
+    echo "" . $large . " " . $upper . " " . $narrow . " " . $inferred . "\n";
+    echo "" . scaled() . " " . AVOGADRO . " " . EPSILON . "\n";
+}

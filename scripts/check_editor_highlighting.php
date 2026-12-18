@@ -951,6 +951,32 @@ function check_vscode_grammar(): void
         $invalidIndex < $operatorsIndex,
         'VS Code attribute context must check invalid syntax before normal operators'
     );
+
+    // Float literals: digits, an optional `.digits`, and an optional exponent
+    // (`e` or `E`, an optional sign, digits). An exponent without digits is a
+    // compiler error, so it must not read as a number.
+    $numberPatterns = $grammar['repository']['numbers']['patterns'] ?? [];
+    $matchesScope = static function (string $scope, string $literal) use ($numberPatterns): bool {
+        return any_match(
+            $numberPatterns,
+            static fn (mixed $pattern): bool => is_array($pattern) &&
+                ($pattern['name'] ?? null) === $scope &&
+                regex_fully_matches($pattern['match'] ?? '(?!)', $literal)
+        );
+    };
+    foreach (['1.25', '1e20', '1E20', '1.5e-3', '1.5e+3', '0e0', '6.02214076e23'] as $literal) {
+        require_check(
+            $matchesScope('constant.numeric.float.doria', $literal),
+            "VS Code grammar must scope `{$literal}` as one float literal"
+        );
+    }
+    foreach (['1e', '1E', '1e+', '1.5e', '1.5e-'] as $literal) {
+        require_check(
+            $matchesScope('invalid.illegal.numeric.exponent.doria', $literal) &&
+                !$matchesScope('constant.numeric.float.doria', $literal),
+            "VS Code grammar must scope the digitless exponent `{$literal}` as invalid"
+        );
+    }
 }
 
 function check_intellij_lexer(): void

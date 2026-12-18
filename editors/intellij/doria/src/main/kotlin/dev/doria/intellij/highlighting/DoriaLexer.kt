@@ -436,6 +436,21 @@ class DoriaLexer(private val highlightHooks: Boolean = true) : LexerBase() {
             }
         }
         tokenType = DoriaTokenTypes.NUMBER
+        // An exponent is `e` or `E`, an optional sign, then digits. Without
+        // digits the compiler rejects the literal, so it shows as invalid.
+        if (tokenEnd < endOffset && (buffer[tokenEnd] == 'e' || buffer[tokenEnd] == 'E')) {
+            tokenEnd++
+            if (tokenEnd < endOffset && (buffer[tokenEnd] == '+' || buffer[tokenEnd] == '-')) {
+                tokenEnd++
+            }
+            if (tokenEnd < endOffset && buffer[tokenEnd].isDigit()) {
+                while (tokenEnd < endOffset && buffer[tokenEnd].isDigit()) {
+                    tokenEnd++
+                }
+            } else {
+                tokenType = DoriaTokenTypes.INVALID
+            }
+        }
     }
 
     private fun scanIdentifierLike() {

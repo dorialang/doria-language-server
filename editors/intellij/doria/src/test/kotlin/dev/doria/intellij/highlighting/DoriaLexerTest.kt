@@ -371,6 +371,19 @@ class DoriaLexerTest : TestCase() {
         assertEquals(DoriaTokenTypes.INVALID, tokens.first { it.text == "instanceof" }.type)
     }
 
+    fun testFloatExponentsAreOneNumberAndIncompleteExponentsAreInvalid() {
+        val fixture = Files.readString(Path.of("..", "..", "fixtures", "float-exponents.doria"))
+        val tokens = lex(fixture)
+        for (literal in listOf("1e20", "1E20", "1.5e-3", "1.5e+3", "6.02214076e23", "1.1920929e-7")) {
+            assertEquals(literal, DoriaTokenTypes.NUMBER, tokens.first { it.text == literal }.type)
+        }
+        assertFalse(tokens.any { it.type == DoriaTokenTypes.INVALID })
+
+        for ((source, literal) in listOf("1e;" to "1e", "1E+;" to "1E+", "1.5e- 3;" to "1.5e-")) {
+            assertEquals(source, DoriaTokenTypes.INVALID, lex(source).first { it.text == literal }.type)
+        }
+    }
+
     fun testNeverIsNotAdvertisedAsAPrimitiveType() {
         val tokens = lex("never \$result = fail();")
 
