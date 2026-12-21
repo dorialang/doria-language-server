@@ -29,11 +29,11 @@ types, and callable-value calls. `once` is an accepted invocation modifier;
 presentation only; `doria-lsp` publishes compiler-owned closure ownership,
 lifetime, escape diagnostics, review-only fixes, and semantic hovers, together
 with Stage 30 List-algorithm diagnostics and semantic facts.
-Valid closures are diagnostic-free in ordinary target-neutral editor analysis and
-execute through the compiler's debug and native targets and its supported PHP
-compatibility surface. Completion and concrete semantic hovers expose `map`,
+Valid closures are diagnostic-free in editor analysis and execute through the
+compiler's debug and native targets and its PHP output. Completion and concrete
+semantic hovers expose `map`,
 `filter`, and `reduce` on `List<T>` only; diagnostics remain compiler-owned.
-PHP remains secondary. Stages 30 through 33, Phase F, and the Native Testing
+Stages 30 through 33, Phase F, and the Native Testing
 Foundation are complete. `doria-lsp` consumes
 compiler-owned behavioral declaration facts and Baton/compiler source scope to
 publish declaration and description semantic tokens in development sources. The
@@ -55,6 +55,12 @@ semantics, or PHP export behavior. Top-level
 `internal` declarations retain ordinary declaration scopes with `internal` as a
 modifier. The grammar does not implement package visibility, capture, callable,
 or execution semantics.
+
+Unsafe code and foreign functions are highlighted too: `unsafe` blocks,
+expressions and functions, `extern "C"` declarations, foreign `struct` and
+`union` types, the `declare(unsafe: "deny");` directive, and calls that state
+their type arguments, such as `Pointer::cast<int32>($address)`. `struct` and
+`union` are ordinary names everywhere else.
 
 The grammar also presents the accepted constructor-only `parameter` keyword and
 constructor `override` roles. Semantic meaning, role diagnostics, hover,

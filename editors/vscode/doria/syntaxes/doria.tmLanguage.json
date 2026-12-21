@@ -420,7 +420,7 @@
         },
         {
           "name": "meta.function.anonymous.doria",
-          "begin": "\\b(function)\\s*(\\()(?=(?:[^(){};]+|\\((?:[^(){};]+|\\([^(){};]*\\))*\\))*\\)\\s*:\\s*\\??[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)*(?:<[^>]+>)?(?:\\[\\])*(?:\\s+with\\s*\\([^()]+\\))?\\s*\\{)",
+          "begin": "\\b(function)\\s*(\\()(?=(?:[^(){};]|\\((?:[^(){};]|\\([^(){};]*\\))*\\))*\\)\\s*:\\s*\\??[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)*(?:<[^>]+>)?(?:\\[\\])*(?:\\s+with\\s*\\([^()]+\\))?\\s*\\{)",
           "beginCaptures": {
             "1": {
               "name": "keyword.declaration.function.anonymous.doria"
@@ -638,7 +638,7 @@
         },
         {
           "name": "meta.import.doria",
-          "begin": "^(use)\\b(?=\\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)+(?:\\s+as\\s+[A-Za-z_][A-Za-z0-9_]*)?|[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)+\\\\\\{\\s*[A-Za-z_][A-Za-z0-9_]*(?:\\s+as\\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*(?:\\s+as\\s+[A-Za-z_][A-Za-z0-9_]*)?)*\\s*,?\\s*\\})\\s*;)",
+          "begin": "^(use)\\b(?=\\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)+(?:\\s+as\\s+[A-Za-z_][A-Za-z0-9_]*)?|[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)+\\\\\\{\\s*[A-Za-z_][A-Za-z0-9_]*(?:\\s+as\\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*(?:\\s+as\\s+[A-Za-z_][A-Za-z0-9_]*)?)*\\s*,?\\s*\\})\\s*;|\\s+[A-Za-z_][A-Za-z0-9_]*(?:\\\\[A-Za-z_][A-Za-z0-9_]*)+\\\\\\{[^{}*;]*$)",
           "beginCaptures": {
             "1": {
               "name": "keyword.control.import.doria"
@@ -651,6 +651,9 @@
             }
           },
           "patterns": [
+            {
+              "include": "#comments"
+            },
             {
               "match": "(\\bas\\b)\\s+([A-Za-z_][A-Za-z0-9_]*)",
               "captures": {
@@ -703,6 +706,51 @@
             },
             "2": {
               "name": "constant.other.enum.case.doria"
+            }
+          }
+        },
+        {
+          "match": "\\b(extern)\\s+(\"C\")\\s+(struct|union)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.extern.doria"
+            },
+            "2": {
+              "name": "string.quoted.double.abi.doria"
+            },
+            "3": {
+              "name": "keyword.declaration.foreign-type.doria"
+            },
+            "4": {
+              "name": "entity.name.type.foreign.doria"
+            }
+          }
+        },
+        {
+          "match": "\\b(extern)\\s+(\"C\")",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.extern.doria"
+            },
+            "2": {
+              "name": "string.quoted.double.abi.doria"
+            }
+          }
+        },
+        {
+          "match": "\\b(declare)\\s*(\\()\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(:)",
+          "captures": {
+            "1": {
+              "name": "keyword.directive.doria"
+            },
+            "2": {
+              "name": "punctuation.section.directive.begin.doria"
+            },
+            "3": {
+              "name": "variable.parameter.directive.doria"
+            },
+            "4": {
+              "name": "punctuation.separator.key-value.doria"
             }
           }
         },
@@ -798,7 +846,7 @@
           }
         },
         {
-          "match": "(\\?->|->)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "match": "(\\?->|->)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\(|<[A-Za-z_\\\\?][^;(){}$]*>\\s*\\()",
           "captures": {
             "1": {
               "name": "keyword.operator.accessor.doria"
@@ -820,7 +868,7 @@
           }
         },
         {
-          "match": "(::)\\s*([a-z_][A-Za-z0-9_]*)\\b(?!\\s*\\()",
+          "match": "(::)\\s*([a-z_][A-Za-z0-9_]*)\\b(?!\\s*(?:\\(|<[A-Za-z_\\\\?][^;(){}$]*>\\s*\\())",
           "captures": {
             "1": {
               "name": "punctuation.accessor.static.doria"
@@ -831,7 +879,7 @@
           }
         },
         {
-          "match": "(::)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "match": "(::)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\(|<[A-Za-z_\\\\?][^;(){}$]*>\\s*\\()",
           "captures": {
             "1": {
               "name": "punctuation.accessor.static.doria"
@@ -1075,15 +1123,27 @@
           "match": "\\b(?:self|parent)\\b"
         },
         {
+          "name": "keyword.control.unsafe.doria",
+          "match": "\\bunsafe\\b(?=\\s*(?:[({]|$))"
+        },
+        {
+          "name": "storage.modifier.unsafe.doria",
+          "match": "\\bunsafe\\b"
+        },
+        {
+          "name": "keyword.declaration.extern.doria",
+          "match": "\\bextern\\b"
+        },
+        {
           "name": "keyword.other.reserved.doria",
-          "match": "\\b(?:async|await|spawn|scope|unsafe|extern)\\b"
+          "match": "\\b(?:async|await|spawn|scope)\\b"
         }
       ]
     },
     "types": {
       "patterns": [
         {
-          "begin": "\\b(List|Dictionary|Set|SortedDictionary|SortedSet|PriorityQueue|Deque|SharedReference|WeakReference|WritableSharedReference|WritableWeakReference|ReadonlySharedReferenceAccess|WritableSharedReferenceAccess|Sendable|Shareable|Ptr|MutPtr|Bytes)\\s*(<)",
+          "begin": "\\b(List|Dictionary|Set|SortedDictionary|SortedSet|PriorityQueue|Deque|SharedReference|WeakReference|WritableSharedReference|WritableWeakReference|ReadonlySharedReferenceAccess|WritableSharedReferenceAccess|Sendable|Shareable|ArrayRegion|WritableArrayRegion|Bytes)\\s*(<)",
           "beginCaptures": {
             "1": {
               "name": "support.type.collection.doria"
@@ -1151,7 +1211,7 @@
         },
         {
           "name": "support.type.collection.doria",
-          "match": "\\b(?:List|Dictionary|Set|SortedDictionary|SortedSet|PriorityQueue|Deque|SharedReference|WeakReference|WritableSharedReference|WritableWeakReference|ReadonlySharedReferenceAccess|WritableSharedReferenceAccess|Sendable|Shareable|Ptr|MutPtr|Bytes)\\b"
+          "match": "\\b(?:List|Dictionary|Set|SortedDictionary|SortedSet|PriorityQueue|Deque|SharedReference|WeakReference|WritableSharedReference|WritableWeakReference|ReadonlySharedReferenceAccess|WritableSharedReferenceAccess|Sendable|Shareable|ArrayRegion|WritableArrayRegion|Bytes)\\b"
         },
         {
           "match": "\\b([A-Z][A-Za-z0-9_]*)\\b\\s*(?=\\$)",
@@ -1182,7 +1242,7 @@
       "patterns": [
         {
           "name": "entity.name.function.call.doria",
-          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b(?=\\s*\\()"
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b(?=\\s*(?:\\(|<[A-Za-z_\\\\?][^;(){}$]*>\\s*\\())"
         }
       ]
     },

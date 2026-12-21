@@ -131,8 +131,6 @@ $acceptedKeywords = [
 $plannedKeywords = [
     'async',
     'await',
-    'unsafe',
-    'extern',
     'open',
     'override',
     'get',
@@ -191,8 +189,8 @@ $plannedTypes = [
     'WritableSharedReferenceAccess',
     'Sendable',
     'Shareable',
-    'Ptr',
-    'MutPtr',
+    'ArrayRegion',
+    'WritableArrayRegion',
     'Bytes',
     'List',
     'Dictionary',
@@ -255,6 +253,8 @@ $lspSupportedTypes = [
     'WritableWeakReference',
     'ReadonlySharedReferenceAccess',
     'WritableSharedReferenceAccess',
+    'ArrayRegion',
+    'WritableArrayRegion',
 ];
 $wordOperators = ['not', 'and', 'or', 'xor'];
 $stage13SymbolOperators = [
@@ -649,6 +649,17 @@ function check_vscode_grammar(): void
         require_check(str_contains($grammarText, $scope), "VS Code grammar is missing accepted enum scope '{$scope}'");
     }
     foreach ([
+        'keyword.control.unsafe.doria',
+        'storage.modifier.unsafe.doria',
+        'keyword.declaration.extern.doria',
+        'string.quoted.double.abi.doria',
+        'keyword.declaration.foreign-type.doria',
+        'entity.name.type.foreign.doria',
+        'variable.parameter.directive.doria',
+    ] as $scope) {
+        require_check(str_contains($grammarText, $scope), "VS Code grammar is missing foreign-function scope '{$scope}'");
+    }
+    foreach ([
         'keyword.declaration.constant.doria',
         'constant.other.doria',
         'constant.other.class.doria',
@@ -859,6 +870,7 @@ function check_vscode_grammar(): void
     $traitBegin = (string) ($traitPatterns[0]['begin'] ?? '');
     require_check(regex_matches($importBegin, 'use App\\Models\\User;'), 'VS Code import pattern must match namespace imports');
     require_check(regex_matches($importBegin, 'use Doria\\Std\\Math\\{Vector2, Vector3 as Position3,};'), 'VS Code import pattern must match grouped namespace imports');
+    require_check(regex_matches($importBegin, 'use Doria\\Std\\Ffi\\{'), 'VS Code import pattern must match a grouped import that continues on the next line');
     require_check(!regex_matches($importBegin, 'use Acme\\Model\\{};'), 'VS Code import pattern must reject empty grouped imports');
     require_check(!regex_matches($importBegin, 'use Acme\\Model\\{*};'), 'VS Code import pattern must reject wildcard grouped imports');
     require_check(!regex_matches($importBegin, '    uses HasSlug;'), 'VS Code import pattern must not match class-body trait composition');
@@ -1158,7 +1170,7 @@ function check_intellij_lexer(): void
         'IntelliJ lexer must mark the PHP static-access sigil invalid'
     );
     require_check(
-        str_contains($lexerText, "private fun isCallName(): Boolean = nextNonWhitespace(tokenEnd) == '('") &&
+        str_contains($lexerText, "private fun isCallName(): Boolean = nextNonWhitespace(typeArgumentsEnd(tokenEnd) ?: tokenEnd) == '('") &&
             str_contains($lexerText, 'isCallName() -> callableTokenType()') &&
             str_contains($lexerText, 'callableTokenType()') &&
             str_contains($lexerText, '"->" -> DoriaTokenTypes.METHOD_CALL') &&
@@ -1637,8 +1649,11 @@ function check_fixture(): void
         'match ($option)',
         'Option::Some($value)',
         'default => -1',
-        'unsafe',
-        'extern',
+        'declare(unsafe: "allow");',
+        'extern "C" {',
+        'extern "C" struct Color',
+        'unsafe function sum',
+        'return unsafe(Pointer::cast<int32>($left)->read());',
         '#[PhpExport]',
         '#[App\Routing\Route(path: "/parser", name: "parser.show")]',
         'imports: [',

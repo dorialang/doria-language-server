@@ -460,14 +460,8 @@ class DoriaLexer(private val highlightHooks: Boolean = true) : LexerBase() {
         }
 
         val text = buffer.subSequence(tokenStart, tokenEnd).toString()
-        tokenType = when (text) {
+        tokenType = keywordNameTokenType(text) ?: when (text) {
             in INVALID_KEYWORDS -> DoriaTokenTypes.INVALID
-
-            "async", "await", "spawn", "scope" -> when (previousAccessor()) {
-                "->" -> if (isCallName()) DoriaTokenTypes.METHOD_CALL else DoriaTokenTypes.PROPERTY
-                "::" -> if (isCallName()) DoriaTokenTypes.STATIC_METHOD_CALL else DoriaTokenTypes.STATIC_PROPERTY
-                else -> if (isFunctionDeclarationName()) DoriaTokenTypes.FUNCTION_DECLARATION else DoriaTokenTypes.KEYWORD
-            }
 
             "use" -> useTokenType()
 
@@ -483,6 +477,16 @@ class DoriaLexer(private val highlightHooks: Boolean = true) : LexerBase() {
 
             else -> contextualIdentifierTokenType(text)
         }
+    }
+
+    /** A keyword that names a member or a callable where the grammar expects a name. */
+    private fun keywordNameTokenType(text: String): IElementType? = when {
+        text in MEMBER_NAME_KEYWORDS && previousAccessor() == "->" ->
+            if (isCallName()) DoriaTokenTypes.METHOD_CALL else DoriaTokenTypes.PROPERTY
+        text in MEMBER_NAME_KEYWORDS && previousAccessor() == "::" ->
+            if (isCallName()) DoriaTokenTypes.STATIC_METHOD_CALL else DoriaTokenTypes.STATIC_PROPERTY
+        text in DECLARATION_NAME_KEYWORDS && isFunctionDeclarationName() -> DoriaTokenTypes.FUNCTION_DECLARATION
+        else -> null
     }
 
     private fun contextualIdentifierTokenType(text: String): IElementType = when {
@@ -528,6 +532,7 @@ class DoriaLexer(private val highlightHooks: Boolean = true) : LexerBase() {
             else -> when {
                 text == "where" && isNominalConditionHead() ->
                     DoriaTokenTypes.KEYWORD
+                text in FOREIGN_TYPE_KEYWORDS && followsForeignAbi() -> DoriaTokenTypes.KEYWORD
                 highlightHooks && text in setOf("get", "set", "borrowed") && isHookHeaderToken() ->
                     if (text == "borrowed") DoriaTokenTypes.MODIFIER else DoriaTokenTypes.KEYWORD
                 isFunctionDeclarationName() -> DoriaTokenTypes.FUNCTION_DECLARATION
@@ -776,7 +781,35 @@ class DoriaLexer(private val highlightHooks: Boolean = true) : LexerBase() {
         (previousIdentifier() == "case" && text.first().isUpperCase()) ||
             (previousAccessor() == "::" && ENUM_CASE_REFERENCE_NAME.matches(text))
 
-    private fun isCallName(): Boolean = nextNonWhitespace(tokenEnd) == '('
+    private fun isCallName(): Boolean = nextNonWhitespace(typeArgumentsEnd(tokenEnd) ?: tokenEnd) == '('
+
+    /** The offset after the `<...>` type arguments that follow [index], as in `cast<int32>(`. */
+    private fun typeArgumentsEnd(index: Int): Int? {
+        if (nextNonWhitespace(index) != '<') {
+            return null
+        }
+        var cursor = index
+        var depth = 0
+        while (cursor < endOffset) {
+            val char = buffer[cursor]
+            when {
+                char == '<' -> depth++
+                char == '>' -> {
+                    depth--
+                    if (depth == 0) {
+                        return cursor + 1
+                    }
+                }
+                !char.isWhitespace() && !isIdentifierPart(char) && char !in ",?\\[]" -> return null
+            }
+            cursor++
+        }
+        return null
+    }
+
+    /** Whether `extern "C"` stands directly before the token, which makes `struct` and `union` keywords. */
+    private fun followsForeignAbi(): Boolean =
+        FOREIGN_ABI_PREFIX.containsMatchIn(buffer.subSequence(startOffset, tokenStart))
 
     private fun isConstantName(text: String): Boolean =
         isConstantDeclaration() || CONSTANT_REFERENCE_NAME.matches(text)
@@ -795,7 +828,7 @@ class DoriaLexer(private val highlightHooks: Boolean = true) : LexerBase() {
     }
 
     private fun isConstructorTypeName(): Boolean {
-        if (nextNonWhitespace(tokenEnd) != '(') {
+        if (!isCallName()) {
             return false
         }
 
@@ -1157,6 +1190,13 @@ class DoriaLexer(private val highlightHooks: Boolean = true) : LexerBase() {
             "throws",
         )
 
+        // Keywords the compiler also reads as names, after `->` and `::` and after `function`.
+        private val DECLARATION_NAME_KEYWORDS = setOf("async", "await", "spawn", "scope", "use", "open")
+        private val MEMBER_NAME_KEYWORDS = DECLARATION_NAME_KEYWORDS + setOf("not", "borrow")
+
+        private val FOREIGN_TYPE_KEYWORDS = setOf("struct", "union")
+        private val FOREIGN_ABI_PREFIX = Regex("\\bextern\\s+\"C\"\\s+$")
+
         private val TYPE_TEST_OPERATORS = setOf("is")
         private val WORD_OPERATORS = setOf("not", "and", "or", "xor")
         private val LOGICAL_SYMBOL_OPERATORS = setOf("!", "&&", "||")
@@ -1218,8 +1258,8 @@ class DoriaLexer(private val highlightHooks: Boolean = true) : LexerBase() {
             "WritableSharedReferenceAccess",
             "Sendable",
             "Shareable",
-            "Ptr",
-            "MutPtr",
+            "ArrayRegion",
+            "WritableArrayRegion",
             "Bytes",
         )
 

@@ -10,7 +10,7 @@ use Doria\Std\Math\{
 
 include "generated/routes.doria";
 
-declare(strict_types: true);
+declare(unsafe: "allow");
 
 // Stage 20: statics and constant evaluation.
 const DEFAULT_LIMIT = 25;
@@ -545,12 +545,31 @@ async function fetchUser(int $id): User
     return await $client->fetchUser($id);
 }
 
-// Planned/future: unsafe and C FFI.
-unsafe {
-    extern "C" {
-        function malloc(uint64 $size): Ptr<void>;
-        function memcpy(MutPtr<void> $dst, Ptr<void> $src, uint64 $size): MutPtr<void>;
+// Stage 40: unsafe code and foreign functions.
+#[Library("zlib")]
+extern "C" {
+    function compressBound(CLong $length): CLong;
+}
+
+extern "C" struct Color
+{
+    uint8 $red;
+    uint8[3] $rest;
+}
+
+extern "C" function compareNumbers(Pointer<Opaque> $left, Pointer<Opaque> $right): int32
+{
+    return unsafe(Pointer::cast<int32>($left)->read());
+}
+
+/** @safety `$values` addresses `$count` integers. */
+unsafe function sum(Pointer<int32> $values, int $count): int
+{
+    let writable $total = 0;
+    foreach (ArrayRegion::fromPointer($values, $count) as int32 $value) {
+        $total += Int::from($value);
     }
+    return $total;
 }
 
 // Planned/future: open classes and explicit overrides.

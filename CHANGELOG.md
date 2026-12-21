@@ -24,6 +24,8 @@ This project follows the Doria toolchain CalVer.
     including the named arguments of a construction in another file.
   - Documentation templates add `@safety` for unsafe and foreign functions and
     `@var` for foreign fields.
+  - VS Code and JetBrains highlight the new syntax, and calls that state their
+    type arguments.
 - Types that need no import, such as `List`, `Dictionary`, `mixed` and `Error`,
   have documentation in completion, and the same hover inside a namespace as
   outside one.
@@ -37,10 +39,15 @@ This project follows the Doria toolchain CalVer.
 - Attribute hovers show the targets an attribute accepts in words and what an
   attribute the compiler provides does. The hover of `#[Test]` says that
   `baton test` runs the function.
+- VS Code keeps the colors of a line that holds a long function type. A type of
+  about 20 characters or more could leave its whole line without colors. A
+  grouped `use` that spans several lines is colored as an import.
 - Removed: rename on members the compiler provides, such as `$list->count`. It
   rewrote the use and left a program that did not compile.
 - Removed: the compiler's internal members and bodies from the hovers of
   standard-library types, and the heading "Declared compiler-known contract".
+- Removed: highlighting of `Ptr` and `MutPtr` as types. The language names them
+  `Pointer` and `WritablePointer`.
 - VS Code and JetBrains highlight a float literal with an exponent, such as
   `1e20`, `1E20`, `1.5e-3` or `1.5e+3`, as one number. VS Code left `1e20`
   unhighlighted and JetBrains split it into a number and a name. An

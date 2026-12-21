@@ -282,6 +282,31 @@ class DoriaLexerTest : TestCase() {
         }
     }
 
+    fun testForeignFunctionsUseKeywordTypeAndMemberTokens() {
+        val fixture = Files.readString(Path.of("..", "..", "fixtures", "foreign-functions.doria"))
+        val tokens = lex(fixture)
+        for (keyword in listOf("declare", "unsafe", "extern", "struct", "union")) {
+            val occurrences = tokens.filter { it.text == keyword }
+            assertTrue(keyword, occurrences.isNotEmpty())
+            assertTrue(keyword, occurrences.all { it.type == DoriaTokenTypes.KEYWORD })
+        }
+        for (name in listOf("cast", "borrow", "reclaim", "create")) {
+            assertEquals(name, DoriaTokenTypes.STATIC_METHOD_CALL, tokens.first { it.text == name }.type)
+        }
+        assertEquals(DoriaTokenTypes.COLLECTION_TYPE, tokens.first { it.text == "ArrayRegion" }.type)
+        assertEquals(DoriaTokenTypes.TYPE_NAME, tokens.last { it.text == "Pointer" }.type)
+        assertEquals(DoriaTokenTypes.CLASS_CONSTANT, tokens.first { it.text == "SIZE" }.type)
+        assertEquals(DoriaTokenTypes.DOC_COMMENT_TAG, tokens.first { it.text == "@safety" }.type)
+        assertFalse(tokens.any { it.type == DoriaTokenTypes.INVALID })
+        val names = lex("\$value->struct; function union(): void {} \$gate->not(\$other); Window::open(); new Box<int>(1); \$items->map<string>(fn (int \$item) => \"\");")
+        assertEquals(DoriaTokenTypes.PROPERTY, names.first { it.text == "struct" }.type)
+        assertEquals(DoriaTokenTypes.FUNCTION_DECLARATION, names.first { it.text == "union" }.type)
+        assertEquals(DoriaTokenTypes.METHOD_CALL, names.first { it.text == "not" }.type)
+        assertEquals(DoriaTokenTypes.STATIC_METHOD_CALL, names.first { it.text == "open" }.type)
+        assertEquals(DoriaTokenTypes.TYPE_NAME, names.first { it.text == "Box" }.type)
+        assertEquals(DoriaTokenTypes.METHOD_CALL, names.first { it.text == "map" }.type)
+    }
+
     fun testNativeTestingSlice2UsesOrdinaryCallMemberAndTypeTokens() {
         val fixture = Files.readString(
             Path.of("..", "..", "fixtures", "native-testing-slice2.doria"),
@@ -443,10 +468,14 @@ class DoriaLexerTest : TestCase() {
 
     fun testCompleteCollectionFamilyUsesCollectionTypeHighlighting() {
         val tokens = lex(
-            "SortedDictionary<int, string> SortedSet<int> PriorityQueue<int> Deque<string>",
+            "SortedDictionary<int, string> SortedSet<int> PriorityQueue<int> Deque<string> " +
+                "ArrayRegion<int> WritableArrayRegion<int>",
         )
 
-        for (name in listOf("SortedDictionary", "SortedSet", "PriorityQueue", "Deque")) {
+        val names = listOf(
+            "SortedDictionary", "SortedSet", "PriorityQueue", "Deque", "ArrayRegion", "WritableArrayRegion",
+        )
+        for (name in names) {
             assertEquals(DoriaTokenTypes.COLLECTION_TYPE, tokens.first { it.text == name }.type)
         }
         assertFalse(tokens.any { it.type == DoriaTokenTypes.INVALID })
