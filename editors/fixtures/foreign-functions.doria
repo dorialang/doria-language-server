@@ -1,0 +1,133 @@
+declare(unsafe: "allow");
+
+namespace Acme\Native;
+
+use Doria\Std\Ffi\{
+    CaptureSystemCode,
+    CChar,
+    CLong,
+    CSize,
+    CString,
+    ForeignCall,
+    Handle,
+    Library,
+    LinkName,
+    NonBlocking,
+    Opaque,
+    OperatingSystem,
+    Platform,
+    Pointer,
+    SystemCodeSource,
+    Variadic,
+    WritablePointer,
+};
+
+/** @safety Pointers must stay valid for the lengths given. */
+extern "C" {
+    #[NonBlocking]
+    function labs(CLong $value): CLong;
+
+    #[LinkName("open")]
+    #[CaptureSystemCode(SystemCodeSource::Errno)]
+    function openFile(Pointer<CChar> $path, int32 $flags): int32;
+
+    #[LinkName("snprintf")]
+    #[Variadic(3)]
+    function formatNumber(WritablePointer<uint8> $target, CSize $size, Pointer<CChar> $format, int32 $value): int32;
+
+    function qsort(
+        WritablePointer<Opaque> $base,
+        CSize $count,
+        CSize $width,
+        extern "C" function(Pointer<Opaque>, Pointer<Opaque>): int32 $compare,
+    ): void;
+}
+
+/**
+ * Compresses with zlib.
+ *
+ * @safety The source holds `$length` bytes.
+ */
+#[Library("zlib")]
+internal extern "C" {
+    function compressBound(CLong $length): CLong;
+}
+
+extern "C" struct Color
+{
+    uint8 $red;
+    uint8 $green = 7;
+    uint8[4] $rest;
+}
+
+extern "C" union Number
+{
+    int32 $whole;
+    float32 $real;
+}
+
+extern "C" struct Stream;
+
+extern "C" function compareNumbers(Pointer<Opaque> $left, Pointer<Opaque> $right): int32
+{
+    unsafe {
+        let $first = Pointer::cast<int32>($left)->read();
+        let $second = Pointer::cast<int32>($right)->read();
+        return $first - $second;
+    }
+}
+
+class Counter
+{
+    writable int $calls = 0;
+
+    /**
+     * Reads a color.
+     *
+     * @safety The pointer addresses one color.
+     */
+    static unsafe function readColor(Pointer<Color> $color): Color
+    {
+        return unsafe($color->read());
+    }
+}
+
+function describe(?Pointer<Stream> $stream): bool
+{
+    return $stream == null;
+}
+
+function sum(ArrayRegion<int32> $values): int
+{
+    let writable $total = 0;
+    foreach ($values as int $index => int32 $value) {
+        $total += Int::from($value) + $index;
+    }
+    return $total;
+}
+
+function main(): void
+{
+    let writable $color = new Color(red: 5);
+    $color->green = 9;
+    writable int32[] $order = [3, 1, 2];
+    let $number = new Number(whole: 3);
+    let $path = CString::from("/nowhere");
+    let $handle = Handle::create(new Counter());
+
+    unsafe {
+        let $counter = Handle::borrow<Counter>($handle);
+        let $copy = Counter::readColor(Pointer::to($color));
+        let $status = openFile($path->pointer, 0);
+        echo "{$counter->calls} {$copy->red} {$number->whole} {$status}\n";
+    }
+    echo sum($order->getRegion(0, 3));
+    let $returned = unsafe(Handle::reclaim<Counter>($handle));
+
+    let $absolute = unsafe(labs(CLong::from(-7)));
+    echo Int::from($absolute) + ForeignCall::lastSystemCode + Color::SIZE;
+    if (Platform::operatingSystem == OperatingSystem::Windows) {
+        echo "Windows\n";
+    }
+    echo describe(null);
+}

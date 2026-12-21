@@ -25,6 +25,7 @@ use doriac::testing::SourceSemanticContext;
 
 mod analysis;
 mod baton_discovery;
+mod compiler_known_types;
 mod file_uri;
 mod project;
 mod workspace_graph;
@@ -478,7 +479,8 @@ impl Server {
             }
             "textDocument/completion" => {
                 if let Some(id) = id {
-                    send_response(writer, id, self.completion(message.get("params")))?;
+                    let completion = with_markdown(self.completion(message.get("params")));
+                    send_response(writer, id, completion)?;
                 }
             }
             "textDocument/hover" => {
@@ -1050,11 +1052,12 @@ impl Server {
         }
         if let Some(hover) = document.analysis.hover_at_offset(offset) {
             let mut markdown = hover.markdown;
-            if let Some(indexed) = &indexed {
-                if !markdown.contains(&indexed.markdown) {
-                    markdown.push_str("\n\n---\n\n");
-                    markdown.push_str(&indexed.markdown);
-                }
+            if let Some(added) = indexed
+                .as_ref()
+                .and_then(|indexed| indexed.beyond(&markdown))
+            {
+                markdown.push_str("\n\n---\n\n");
+                markdown.push_str(&added);
             }
             return Some(json!({
                 "contents": {
@@ -1096,10 +1099,19 @@ impl Server {
             return Value::Null;
         };
         json!({
-            "signatures": help.iter().map(|signature| json!({
-                "label": signature.label,
-                "activeParameter": signature.active_parameter,
-            })).collect::<Vec<_>>(),
+            "signatures": help.iter().map(|signature| {
+                let mut information = json!({
+                    "label": signature.label,
+                    "activeParameter": signature.active_parameter,
+                });
+                if let Some(documentation) = &signature.documentation {
+                    information["documentation"] = json!({
+                        "kind": "markdown",
+                        "value": documentation,
+                    });
+                }
+                information
+            }).collect::<Vec<_>>(),
             "activeSignature": 0,
             "activeParameter": help[0].active_parameter,
         })
@@ -1392,11 +1404,16 @@ impl Server {
                     {
                         continue;
                     }
-                    let candidate = workspace_index::declaration_completion(declaration);
+                    let hover = analysis.hover_at_offset(declaration.name_span.start);
+                    let candidate = workspace_index::declaration_completion(
+                        declaration,
+                        hover.map(|hover| hover.markdown),
+                    );
                     items.push(json!({
                         "label": candidate.label,
                         "kind": candidate.kind,
                         "detail": candidate.detail,
+                        "documentation": candidate.documentation,
                     }));
                 }
                 for candidate in self
@@ -1408,6 +1425,7 @@ impl Server {
                             "label": candidate.label,
                             "kind": candidate.kind,
                             "detail": candidate.detail,
+                            "documentation": candidate.documentation,
                         }));
                     }
                 }
@@ -3418,6 +3436,15 @@ fn keyword_completion_item(keyword: &str) -> Value {
         "borrow" => {
             item["documentation"] = json!(hover_description(&TokenKind::Borrow));
         }
+        "unsafe" => {
+            item["documentation"] = json!(hover_description(&TokenKind::Unsafe));
+        }
+        "extern" => {
+            item["documentation"] = json!(hover_description(&TokenKind::Extern));
+        }
+        "declare" => {
+            item["documentation"] = json!(hover_description(&TokenKind::Declare));
+        }
         "fn" => {
             item["detail"] = json!("Doria arrow-closure keyword");
             item["documentation"] = json!("Declares an arrow closure. Parameters are explicitly typed and the return type is inferred from the expression body. Enclosing locals must be listed explicitly in a `with` clause. The compiler checks closure signatures, captures, ownership, invocation mode, checked effects, and escape.");
@@ -3457,6 +3484,11 @@ fn type_completion_item(ty: &str) -> Value {
     if let Some(documentation) = shared_ownership_type_description(ty) {
         item["detail"] = json!("compiler-known Doria shared-ownership type");
         item["documentation"] = json!(documentation);
+    }
+    if item["documentation"].is_null() {
+        if let Some(documentation) = core_type_description(ty) {
+            item["documentation"] = json!(documentation);
+        }
     }
     item
 }
@@ -3505,28 +3537,21 @@ fn name_completion_list() -> Vec<Value> {
             "documentation": builtin_documentation_with_effects(builtin),
         })
     }));
-    items.extend(
-        doriac::compiler_known_io::CANONICAL_TYPES
-            .into_iter()
-            .chain(doriac::compiler_known_stream::CANONICAL_TYPES)
-            .chain(doriac::compiler_known_time::CANONICAL_TYPES)
-            .chain(doriac::compiler_known_concurrency::CANONICAL_TYPES)
-            .map(|name| {
-                json!({
-                    "label": name,
-                    "kind": compiler_known_declaration(name).map_or(25, |(_, _, kind)| kind),
-                    "detail": "compiler-known Doria standard-library type",
-                    "documentation": compiler_known_type_documentation(name),
-                })
-            }),
-    );
+    items.extend(compiler_known_types::names().map(|name| {
+        json!({
+            "label": name,
+            "kind": compiler_known_types::completion_kind(&name),
+            "detail": "compiler-known Doria standard-library type",
+            "documentation": compiler_known_types::documentation(&name),
+        })
+    }));
     items.extend(integer_conversions.into_iter().map(|(label, target)| {
         json!({
             "label": label,
             "kind": 3,
             "detail": "Doria integer conversion intrinsic",
             "documentation": format!(
-                "Compiler-known explicit conversion to `{target}`. Accepts exactly one integer expression and panics when the value is out of range."
+                "Compiler-known explicit conversion to `{target}`. Accepts one integer or C boundary value, such as a `CLong`, and panics when the value is out of range."
             ),
         })
     }));
@@ -3590,23 +3615,32 @@ impl CompletionNames {
 
 /// Whether a general-list item names a type usable at a type site: a class,
 /// interface, enum, record, or built-in type, but not a reserved name. After
-/// `new` only a class can be instantiated.
+/// `new`, a class or a copied value such as a C struct.
 fn is_type_item(item: &Value, new_expression: bool) -> bool {
     let kind = item["kind"].as_u64().unwrap_or_default();
     if new_expression {
-        return kind == 7
-            || (kind == 25
-                && item["label"]
-                    .as_str()
-                    .is_some_and(|label| !BUILT_IN_TYPES.contains(&label)));
+        return matches!(kind, 7 | 22) && !names_unconstructible_type(item);
     }
     matches!(kind, 7 | 8 | 13 | 22 | 25)
         && item["detail"].as_str() != Some("Reserved Doria type name")
 }
 
-/// Built-in scalar, collection, and shared-ownership type names. None is a
+/// Whether an item names a compiler-known type, such as `Duration`, that only
+/// the standard library builds.
+fn names_unconstructible_type(item: &Value) -> bool {
+    let label = item["label"].as_str().unwrap_or_default();
+    let named = item["detail"]
+        .as_str()
+        .and_then(|detail| detail.split('`').nth(1))
+        .unwrap_or_default();
+    [label, named]
+        .into_iter()
+        .any(|name| compiler_known_types::is_constructible(name) == Some(false))
+}
+
+/// Built-in scalar, collection, region and shared-ownership type names. None is a
 /// class that `new` constructs.
-const BUILT_IN_TYPES: [&str; 30] = [
+const BUILT_IN_TYPES: [&str; 32] = [
     "void",
     "int",
     "int8",
@@ -3630,6 +3664,8 @@ const BUILT_IN_TYPES: [&str; 30] = [
     "SortedSet",
     "PriorityQueue",
     "Deque",
+    "ArrayRegion",
+    "WritableArrayRegion",
     "Bytes",
     "SharedReference",
     "WeakReference",
@@ -3802,6 +3838,17 @@ fn indexed_completion_items(completions: Vec<workspace_index::IndexedCompletion>
         "isIncomplete": false,
         "items": items,
     })
+}
+
+/// Marks each item's documentation as the Markdown it is written in; a client
+/// shows a bare string as it stands.
+fn with_markdown(mut completion: Value) -> Value {
+    for item in completion["items"].as_array_mut().into_iter().flatten() {
+        if let Some(documentation) = item["documentation"].as_str() {
+            item["documentation"] = json!({ "kind": "markdown", "value": documentation });
+        }
+    }
+    completion
 }
 
 fn contract_completion_context(
@@ -4211,7 +4258,9 @@ fn hover_at_offset_with_analysis(
             "range": span_to_range(text, span),
         }));
     }
-    let description = intrinsic_companion_hover_at(&tokens, token_index)
+    let description = contextual_word_hover_at(&tokens, token_index)
+        .map(ToOwned::to_owned)
+        .or_else(|| intrinsic_companion_hover_at(&tokens, token_index))
         .or_else(|| compiler_builtin_hover_at(&tokens, token_index))
         .or_else(|| integer_conversion_hover_at(&tokens, token_index).map(ToOwned::to_owned))
         .or_else(|| builtin_method_hover_at(&tokens, token_index))
@@ -4224,6 +4273,32 @@ fn hover_at_offset_with_analysis(
         },
         "range": span_to_range(text, token.span),
     }))
+}
+
+/// Words that mean something only where they stand: `struct` and `union`
+/// after `extern "C"`, and the key and value of a `declare` directive.
+fn contextual_word_hover_at(tokens: &[Token], token_index: usize) -> Option<&'static str> {
+    let preceding = |distance: usize| {
+        token_index
+            .checked_sub(distance)
+            .map(|index| &tokens[index].kind)
+    };
+    match &tokens[token_index].kind {
+        TokenKind::Identifier(name)
+            if matches!(preceding(2), Some(TokenKind::Extern)) && name == "struct" =>
+        {
+            Some("Declares a C struct: named fields, laid out by the C rules of the target. A value is copied like a number. Without a body it is an incomplete type, used only behind a pointer.")
+        }
+        TokenKind::Identifier(name)
+            if matches!(preceding(2), Some(TokenKind::Extern)) && name == "union" =>
+        {
+            Some("Declares a C union: members that share one storage, laid out by the C rules of the target. Reading a member needs an unsafe context.")
+        }
+        TokenKind::Unsafe if matches!(preceding(2), Some(TokenKind::Declare)) => Some(
+            "The file's policy for unsafe code: `\"deny\"` or `\"allow\"`. A package that denies unsafe code cannot be relaxed by one of its files.",
+        ),
+        _ => None,
+    }
 }
 
 fn compiler_builtin_hover_at(tokens: &[Token], token_index: usize) -> Option<String> {
@@ -4272,152 +4347,17 @@ fn compiler_known_type_hover_at(tokens: &[Token], token_index: usize) -> Option<
         return None;
     }
     let qualified = format!("Doria\\Std\\{module}\\{name}");
-    let documentation = compiler_known_type_documentation(&qualified)?;
+    let documentation = compiler_known_types::documentation(&qualified)?;
     Some((
         format!("```doria\n{qualified}\n```\n\n{documentation}"),
         Span::new(segment[0].span.start, segment[6].span.end),
     ))
 }
 
-fn compiler_known_declaration(name: &str) -> Option<(&'static str, Span, u32)> {
-    static TIME_DECLARATIONS: std::sync::LazyLock<doriac::ast::Program> =
-        std::sync::LazyLock::new(|| {
-            let empty = doriac::parse_source("<compiler-known:time>", "")
-                .expect("empty compiler-known source must parse");
-            doriac::compiler_known_time::augment_program(&empty)
-        });
-    static CONCURRENCY_DECLARATIONS: std::sync::LazyLock<doriac::ast::Program> =
-        std::sync::LazyLock::new(|| {
-            let empty = doriac::parse_source(doriac::compiler_known_concurrency::SOURCE_NAME, "")
-                .expect("empty compiler-known source must parse");
-            doriac::compiler_known_concurrency::augment_program(&empty)
-        });
-    let (declarations, source) = if doriac::compiler_known_time::CANONICAL_TYPES.contains(&name) {
-        (
-            &*TIME_DECLARATIONS,
-            doriac::compiler_known_time::SOURCE_TEXT,
-        )
-    } else if doriac::compiler_known_concurrency::CANONICAL_TYPES.contains(&name) {
-        (
-            &*CONCURRENCY_DECLARATIONS,
-            doriac::compiler_known_concurrency::SOURCE_TEXT,
-        )
-    } else if doriac::compiler_known_stream::CANONICAL_TYPES.contains(&name) {
-        (
-            doriac::compiler_known_stream::declarations(),
-            doriac::compiler_known_stream::SOURCE_TEXT,
-        )
-    } else {
-        return None;
-    };
-    declarations.items.iter().find_map(|item| match item {
-        doriac::ast::Item::Enum(declaration) if declaration.name == name => {
-            Some((source, declaration.span, 13))
-        }
-        doriac::ast::Item::Interface(declaration) if declaration.name == name => {
-            Some((source, declaration.span, 8))
-        }
-        doriac::ast::Item::Class(declaration) if declaration.name == name => {
-            let kind = if doriac::inline_value::InlineValueKind::for_name(name).is_some() {
-                22
-            } else {
-                7
-            };
-            Some((source, declaration.span, kind))
-        }
-        _ => None,
-    })
-}
-
-fn compiler_known_type_documentation(name: &str) -> Option<String> {
-    if let Some(ty) = doriac::inline_value::InlineValueKind::for_name(name) {
-        return Some(analysis::inline_value_documentation(ty));
-    }
-    if let Some(ty) = doriac::byte_intrinsics::type_from_source_name(name) {
-        return doriac::byte_intrinsics::type_documentation(&ty).map(str::to_string);
-    }
-    if let Some((source, span, _)) = compiler_known_declaration(name) {
-        let declaration = &source[span.start..span.end];
-        let description = analysis::pending_request_documentation(name)
-            .or_else(|| analysis::transfer_result_documentation(name))
-            .or_else(|| analysis::file_position_documentation(name))
-            .or_else(|| {
-                (name == doriac::compiler_known_stream::STANDARD_STREAMS)
-                    .then_some(analysis::STANDARD_STREAM_DOCUMENTATION)
-            })
-            .or_else(|| {
-                (name == doriac::compiler_known_stream::TRANSFER_GROUP)
-                    .then_some(analysis::TRANSFER_GROUP_CONTROL_DOCUMENTATION)
-            })
-            .into_iter()
-            .chain(analysis::writable_file_documentation(name))
-            .map(|documentation| format!("\n\n{documentation}"))
-            .collect::<String>();
-        return Some(format!(
-            "Declared compiler-known contract:\n\n```doria\n{declaration}\n```{description}"
-        ));
-    }
-    let description = match name {
-        doriac::compiler_known_io::IO_OPERATION => Some(
-            "Compiler-known I/O operation enum.",
-        ),
-        doriac::compiler_known_io::IO_TARGET => Some(
-            "Compiler-known I/O target enum.",
-        ),
-        doriac::compiler_known_io::IO_ERROR_REASON => Some(
-            "Compiler-known I/O reason enum with stable portable categories; host-specific codes remain in `IoError::$systemCode`.",
-        ),
-        doriac::compiler_known_io::UTF8_INPUT_SOURCE => Some(
-            "Compiler-known UTF-8 input-source enum.",
-        ),
-        doriac::compiler_known_io::IO_ERROR => Some(
-            "Compiler-known checked `Error` carrying readonly `message`, `operation`, `target`, `reason`, and nullable `systemCode` and `transferredByteCount` properties. Optional byte progress distinguishes no reported progress (`null`) from a reported count, including zero.",
-        ),
-        doriac::compiler_known_io::INVALID_UTF8_ERROR => Some(
-            "Compiler-known checked `Error` carrying readonly `message`, `source`, `validByteCount`, and nullable `invalidByteCount` properties.",
-        ),
-        _ => None,
-    }?;
-    static IO_DECLARATIONS: std::sync::LazyLock<doriac::ast::Program> =
-        std::sync::LazyLock::new(|| {
-            let empty = doriac::parse_source("<compiler-known:io>", "")
-                .expect("empty compiler-known source must parse");
-            doriac::compiler_known_io::augment_program(&empty)
-        });
-    let declaration = IO_DECLARATIONS.items.iter().find_map(|item| match item {
-        doriac::ast::Item::Enum(declaration) if declaration.name == name => Some(declaration),
-        _ => None,
-    });
-    let Some(declaration) = declaration else {
-        return Some(description.to_string());
-    };
-    let cases = declaration
-        .cases
-        .iter()
-        .map(|case| {
-            let parameters = case
-                .payload
-                .iter()
-                .map(|field| format!("{} ${}", field.ty, field.name))
-                .collect::<Vec<_>>();
-            let payload = if parameters.is_empty() {
-                String::new()
-            } else {
-                format!("({})", parameters.join(", "))
-            };
-            format!("    case {}{payload};", case.name)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(format!(
-        "{description}\n\n```doria\nenum {name}\n{{\n{cases}\n}}\n```"
-    ))
-}
-
 fn builtin_documentation(builtin: Builtin) -> &'static str {
     match builtin {
         Builtin::Panic => {
-            "Terminates execution with a fatal panic, Doria stack trace, and status 101. Panics are not checked errors and are not catchable."
+            "Terminates execution with a fatal panic, a call path, and status 101. Panics are not checked errors and are not catchable."
         }
         Builtin::ReadLine => {
             "Writes and flushes the prompt, then reads one UTF-8 line. Returns `null` only at EOF and `\"\"` for a blank line. I/O and invalid UTF-8 failures are checked errors."
@@ -4490,29 +4430,10 @@ fn intrinsic_companion_hover_at(tokens: &[Token], token_index: usize) -> Option<
     let TokenKind::Identifier(method) = &tokens[token_index].kind else {
         return None;
     };
-    if let Some(receiver) = doriac::byte_intrinsics::type_from_source_name(companion) {
-        if token_index >= 3 && matches!(tokens[token_index - 3].kind, TokenKind::Backslash) {
-            return None;
-        }
-        let member = doriac::byte_intrinsics::member(&receiver, method)?;
-        if member.kind != doriac::byte_intrinsics::ByteMemberKind::StaticMethod {
-            return None;
-        }
-        return Some(format!(
-            "```doria\n{}\n```\n\n{}",
-            analysis::byte_signature(&receiver, &member),
-            member.documentation,
-        ));
-    }
-    if companion != "String" {
+    if token_index >= 3 && matches!(tokens[token_index - 3].kind, TokenKind::Backslash) {
         return None;
     }
-    let member = string_surface::companion(method)?;
-    Some(format!(
-        "```doria\n{}\n```\n\n{}",
-        member.signature(),
-        member.documentation
-    ))
+    analysis::companion_member_hover(companion, method)
 }
 
 struct BuiltinMethod {
@@ -4612,32 +4533,94 @@ fn cross_kind_conversion_description(name: &str) -> Option<&'static str> {
 fn integer_conversion_description(companion: &str) -> Option<&'static str> {
     match companion {
         "Int" => Some(
-            "`Int::from(value)` explicitly converts one integer expression to `int`, the exact `int64` alias. Out-of-range conversion panics.",
+            "`Int::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `int`, the exact `int64` alias. Out-of-range conversion panics.",
         ),
         "Int8" => Some(
-            "`Int8::from(value)` explicitly converts one integer expression to `int8`. Out-of-range conversion panics.",
+            "`Int8::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `int8`. Out-of-range conversion panics.",
         ),
         "Int16" => Some(
-            "`Int16::from(value)` explicitly converts one integer expression to `int16`. Out-of-range conversion panics.",
+            "`Int16::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `int16`. Out-of-range conversion panics.",
         ),
         "Int32" => Some(
-            "`Int32::from(value)` explicitly converts one integer expression to `int32`. Out-of-range conversion panics.",
+            "`Int32::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `int32`. Out-of-range conversion panics.",
         ),
         "Int64" => Some(
-            "`Int64::from(value)` explicitly converts one integer expression to `int64`, the same canonical type as `int`. Out-of-range conversion panics.",
+            "`Int64::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `int64`, the same canonical type as `int`. Out-of-range conversion panics.",
         ),
         "UInt8" => Some(
-            "`UInt8::from(value)` explicitly converts one integer expression to `uint8`. Out-of-range conversion panics.",
+            "`UInt8::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `uint8`. Out-of-range conversion panics.",
         ),
         "UInt16" => Some(
-            "`UInt16::from(value)` explicitly converts one integer expression to `uint16`. Out-of-range conversion panics.",
+            "`UInt16::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `uint16`. Out-of-range conversion panics.",
         ),
         "UInt32" => Some(
-            "`UInt32::from(value)` explicitly converts one integer expression to `uint32`. Out-of-range conversion panics.",
+            "`UInt32::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `uint32`. Out-of-range conversion panics.",
         ),
         "UInt64" => Some(
-            "`UInt64::from(value)` explicitly converts one integer expression to `uint64`. Out-of-range conversion panics.",
+            "`UInt64::from(value)` explicitly converts one integer or C boundary value, such as a `CLong`, to `uint64`. Out-of-range conversion panics.",
         ),
+        _ => None,
+    }
+}
+
+/// The compiler's documentation of `Bytes` and the typed regions.
+fn region_type_description(name: &str) -> Option<&'static str> {
+    use doriac::types::{ByteRegionKind, ResolvedType};
+    let ty = match ByteRegionKind::from_array_source_name(name) {
+        // The text is the same for every element type.
+        Some(kind) => ResolvedType::ArrayRegion(kind, Box::new(ResolvedType::Bool)),
+        None => doriac::byte_intrinsics::type_from_source_name(name)?,
+    };
+    doriac::byte_intrinsics::type_documentation(&ty)
+}
+
+/// What the types a program names without an import are for.
+pub(crate) fn core_type_description(name: &str) -> Option<&'static str> {
+    match name {
+        "mixed" => Some(
+            "The dynamic boundary type: a boxed runtime value that accepts any type but rejects every operation until narrowed with the exact `is` type-test operator or an exact `match` type-binding pattern. `?mixed` adds nullability.",
+        ),
+        "Error" => Some(
+            "`interface Error` is the compiler-known checked-error contract. Nominal conformance, including through an Error subinterface, requires an externally accessible readonly stored `string $message`. Subinterfaces participate in throws coverage, ordered catches, and typed toThrow inspectors while preserving concrete Error identity.",
+        ),
+        "Displayable" => Some(
+            "`interface Displayable` requires exactly `function toString(): string`. Concrete, constrained, erased, inherited, and narrowed views use the same canonical display in interpolation, echo, string-anchored concatenation, and `%s`, with no implicit string assignment or argument conversion.",
+        ),
+        "List" => Some(
+            "`List<T>` is the growable, insertion-ordered sequence: `add`, `insertAt`, `removeAt`, `pop`, `get` (`?T`, `null` when the index is out of range), `contains`, `first`/`last`, and the `count`/`isEmpty` properties (decisions 0100 and 0144). An owned move type.",
+        ),
+        "Dictionary" => Some(
+            "`Dictionary<K, V>` is the insertion-ordered map: `get` (`?V`), `set`, `remove` (`?V`), `containsKey`, `containsValue`, `clear`, the foreach-only `keys`/`values` projections, and `count`/`isEmpty` (decisions 0100 and 0113). Keys require `Hashable`; nullable keys do not inherit payload conformance. An owned move type.",
+        ),
+        "Set" => Some(
+            "`Set<T>` is the insertion-ordered unique-element collection: `Set::from`, `add`, `remove`, `contains`, `union`/`intersect`/`difference`, and `count`/`isEmpty` (decision 0100). Elements require `Hashable`. An owned move type.",
+        ),
+        "SortedDictionary" => Some(
+            "`SortedDictionary<K, V>` is a key-ordered map with the `Dictionary` member surface. Keys and the `keys`/`values` projections use ascending `Comparable<K>` order. An owned move type.",
+        ),
+        "SortedSet" => Some(
+            "`SortedSet<T>` is an ascending-order unique-element collection with the `Set` member surface. Elements require `Comparable<T>`. An owned move type.",
+        ),
+        "PriorityQueue" => Some(
+            "`PriorityQueue<T>` is a min-priority queue: `push`, `pop`, `peek`, `count`, and `isEmpty`. It deliberately has no `foreach` order. Elements require `Comparable<T>`. An owned move type.",
+        ),
+        "Deque" => Some(
+            "`Deque<T>` is a double-ended queue: `pushFront`/`pushBack`, `popFront`/`popBack`, `peekFront`/`peekBack`, `count`, and `isEmpty`. Iteration runs front to back. An owned move type.",
+        ),
+        "String" => Some(
+            "`String` is the companion for canonical string operations. Text indices and lengths use Unicode extended grapheme clusters unless the API explicitly says bytes.",
+        ),
+        name @ ("SharedReference"
+        | "WeakReference"
+        | "WritableSharedReference"
+        | "WritableWeakReference"
+        | "ReadonlySharedReferenceAccess"
+        | "WritableSharedReferenceAccess") => shared_ownership_type_description(name),
+        companion @ ("Int" | "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16"
+        | "UInt32" | "UInt64") => integer_conversion_description(companion),
+        name @ ("Bytes" | "ArrayRegion" | "WritableArrayRegion") => {
+            region_type_description(name)
+        }
         _ => None,
     }
 }
@@ -4680,7 +4663,16 @@ fn hover_description(kind: &TokenKind) -> Option<&'static str> {
             "Retains a source loan through a promoted constructor parameter. `borrow` retains a readonly source loan; `borrow writable` retains exclusive writable access. The object borrows its source without taking ownership and cannot outlive that source.",
         ),
         TokenKind::Writable => Some(
-            "Marks a binding, property, parameter, or method receiver as mutable. In a structural function type it may independently mark writable invocation or a writable parameter borrow.",
+            "Marks a binding, property, parameter, or method receiver as mutable. A `writable` parameter lends the caller's own storage for every type, numbers included, so an assignment in the function changes the caller's value and the parameter takes no default. In a structural function type it may independently mark writable invocation or a writable parameter borrow.",
+        ),
+        TokenKind::Unsafe => Some(
+            "Marks code whose correctness the compiler cannot check. `unsafe { ... }` is a block and `unsafe(value)` covers one expression; both allow calls to C and to `unsafe function`s, pointer access, and other operations that carry obligations. `unsafe function` declares such an obligation: every call needs an unsafe context, and the function's `@safety` documentation states what the caller must ensure. The body of an `unsafe function` is an ordinary context.",
+        ),
+        TokenKind::Extern => Some(
+            "Declares what Doria shares with C. `extern \"C\" { ... }` declares C functions the program calls. `extern \"C\" function` with a body is a Doria function C can call back. `extern \"C\" struct` and `extern \"C\" union` declare C data types. In a type, `extern \"C\" function(int32): int32` is a C function pointer.",
+        ),
+        TokenKind::Declare => Some(
+            "Sets a policy for the whole file. Directives come first, before `namespace` and `use`. `declare(unsafe: \"deny\");` rejects every unsafe context and foreign declaration in the file; `declare(unsafe: \"allow\");` is the default.",
         ),
         TokenKind::Once => Some(
             "Marks a structural function type as consuming and one-shot. Calling a value of this type consumes the function value. The compiler infers and enforces closure invocation modes.",
@@ -4720,7 +4712,7 @@ fn hover_description(kind: &TokenKind) -> Option<&'static str> {
         ),
         TokenKind::New => Some("Constructs an instance of a class."),
         TokenKind::Foreach => Some(
-            "Iterates over supported collections, ranges, or an Iterable/Iterator contract. Every binding requires an explicit type. User-defined iteration is value-only; built-in sequence indices and dictionary keys retain their compiler-defined roles.",
+            "Iterates over supported collections, byte and array regions, ranges, or an Iterable/Iterator contract. Every binding requires an explicit type. User-defined iteration is value-only; built-in sequence indices and dictionary keys retain their compiler-defined roles.",
         ),
         TokenKind::As => Some(
             "Introduces a typed `foreach` binding, an import alias, or an authored trait alias/access adaptation.",
@@ -4781,53 +4773,11 @@ fn hover_description(kind: &TokenKind) -> Option<&'static str> {
             Builtin::from_name(name).map(builtin_documentation)
         }
         TokenKind::Identifier(name) => match name.as_str() {
-            "Error" => Some(
-                "`interface Error` is the compiler-known checked-error contract. Nominal conformance, including through an Error subinterface, requires an externally accessible readonly stored `string $message`. Subinterfaces participate in throws coverage, ordered catches, and typed toThrow inspectors while preserving concrete Error identity.",
-            ),
-            "Displayable" => Some(
-                "`interface Displayable` requires exactly `function toString(): string`. Concrete, constrained, erased, inherited, and narrowed views use the same canonical display in interpolation, echo, string-anchored concatenation, and `%s`, with no implicit string assignment or argument conversion.",
-            ),
             "toString" => Some(
                 "`function toString(): string` is the exact externally accessible readonly instance method required by `Displayable`.",
             ),
-            "List" => Some(
-                "`List<T>` is the growable, insertion-ordered sequence: `add`, `insertAt`, `removeAt`, `pop`, `get` (`?T`, `null` when the index is out of range), `contains`, `first`/`last`, and the `count`/`isEmpty` properties (decisions 0100 and 0144). An owned move type.",
-            ),
-            "Dictionary" => Some(
-                "`Dictionary<K, V>` is the insertion-ordered map: `get` (`?V`), `set`, `remove` (`?V`), `containsKey`, `containsValue`, `clear`, the foreach-only `keys`/`values` projections, and `count`/`isEmpty` (decisions 0100 and 0113). Keys require `Hashable`; nullable keys do not inherit payload conformance. An owned move type.",
-            ),
-            "Set" => Some(
-                "`Set<T>` is the insertion-ordered unique-element collection: `Set::from`, `add`, `remove`, `contains`, `union`/`intersect`/`difference`, and `count`/`isEmpty` (decision 0100). Elements require `Hashable`. An owned move type.",
-            ),
-            "SortedDictionary" => Some(
-                "`SortedDictionary<K, V>` is a key-ordered map with the `Dictionary` member surface. Keys and the `keys`/`values` projections use ascending `Comparable<K>` order. An owned move type.",
-            ),
-            "SortedSet" => Some(
-                "`SortedSet<T>` is an ascending-order unique-element collection with the `Set` member surface. Elements require `Comparable<T>`. An owned move type.",
-            ),
-            "PriorityQueue" => Some(
-                "`PriorityQueue<T>` is a min-priority queue: `push`, `pop`, `peek`, `count`, and `isEmpty`. It deliberately has no `foreach` order. Elements require `Comparable<T>`. An owned move type.",
-            ),
-            "Deque" => Some(
-                "`Deque<T>` is a double-ended queue: `pushFront`/`pushBack`, `popFront`/`popBack`, `peekFront`/`peekBack`, `count`, and `isEmpty`. Iteration runs front to back. An owned move type.",
-            ),
-            "String" => Some(
-                "`String` is the companion for canonical string operations. Text indices and lengths use Unicode extended grapheme clusters unless the API explicitly says bytes.",
-            ),
-            name @ ("SharedReference"
-            | "WeakReference"
-            | "WritableSharedReference"
-            | "WritableWeakReference"
-            | "ReadonlySharedReferenceAccess"
-            | "WritableSharedReferenceAccess") => shared_ownership_type_description(name),
-            "mixed" => Some(
-                "The dynamic boundary type: a boxed runtime value that accepts any type but rejects every operation until narrowed with the exact `is` type-test operator or an exact `match` type-binding pattern. `?mixed` adds nullability.",
-            ),
             "resource" => Some("Reserved for future PHP interop; not a usable core type."),
-            companion @ ("Int" | "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16"
-            | "UInt32" | "UInt64") => integer_conversion_description(companion),
-            "Bytes" => doriac::byte_intrinsics::type_documentation(&doriac::types::ResolvedType::Bytes),
-            _ => None,
+            name => core_type_description(name),
         },
         TokenKind::Variable(_) => Some("Doria variable. Variables must be declared before use."),
         _ => None,
@@ -5190,6 +5140,7 @@ fn send_message<W: Write>(writer: &mut W, message: &Value) -> Result<(), String>
 }
 #[cfg(test)]
 mod tests {
+    mod foreign_functions;
     mod property_hooks;
 
     use std::collections::HashSet;
@@ -5382,10 +5333,8 @@ mod tests {
         assert!(closure_text.contains("function(int): int"));
         assert!(closure_text.contains("Inferred invocation mode"));
         assert!(closure_text.contains("Readonly capture of `$minimum`"));
-        assert!(closure_text.contains("Executable In Debug And Native Targets"));
-        assert!(closure_text.contains(
-            "Explicit closure lowering is available when the program's value families and operations are supported by the PHP backend"
-        ));
+        assert!(closure_text
+            .contains("**Execution capability:** Debug And Native Targets And PHP Output"));
         assert!(!closure_text.contains("BindingId"));
         assert!(!closure_text.contains("ClosureId"));
 
@@ -5436,7 +5385,7 @@ mod tests {
         let narrowed_text = narrowed["contents"]["value"].as_str().unwrap();
         assert!(narrowed_text.contains("function(int): int"));
         assert!(narrowed_text.contains("Compiler-resolved function value after flow narrowing"));
-        assert!(narrowed_text.contains("Executable In Debug And Native Targets"));
+        assert!(narrowed_text.contains("Debug And Native Targets And PHP Output"));
         assert!(!narrowed_text.contains("mixed $value"));
 
         let call = hover_at_offset(source, source.rfind("41").unwrap())
@@ -5490,7 +5439,6 @@ mod tests {
         let text = hover["contents"]["value"].as_str().unwrap();
 
         assert!(!text.contains("**Execution capability:**"));
-        assert!(!text.contains("**PHP compatibility:**"));
     }
 
     #[test]
@@ -5505,15 +5453,14 @@ mod tests {
         let valid = hover_at_offset(source, source.find("fn() => 42").expect("valid closure"))
             .expect("valid closure hover");
         let valid_text = valid["contents"]["value"].as_str().unwrap();
-        assert!(valid_text.contains("Executable In Debug And Native Targets"));
-        assert!(valid_text.contains("**PHP compatibility:**"));
+        assert!(valid_text
+            .contains("**Execution capability:** Debug And Native Targets And PHP Output"));
 
         let call_offset = source.find("$valid()").expect("valid call") + "$valid".len() + 1;
         let call = hover_at_offset(source, call_offset).expect("valid callable-value hover");
         let call_text = call["contents"]["value"].as_str().unwrap();
         assert!(
-            call_text.contains("Executable In Debug And Native Targets")
-                && call_text.contains("**PHP compatibility:**"),
+            call_text.contains("**Execution capability:** Debug And Native Targets And PHP Output"),
             "{diagnostics:#?}\n{call_text}"
         );
 
@@ -5523,10 +5470,7 @@ mod tests {
         )
         .expect("invalid closure hover");
         let invalid_text = invalid["contents"]["value"].as_str().unwrap();
-        assert!(
-            !invalid_text.contains("**Execution capability:**")
-                && !invalid_text.contains("**PHP compatibility:**")
-        );
+        assert!(!invalid_text.contains("**Execution capability:**"));
     }
 
     #[test]
@@ -6860,7 +6804,7 @@ function main(): void
             let doriac::ast::Item::Enum(declaration) = item else {
                 continue;
             };
-            let documentation = compiler_known_type_documentation(&declaration.name).unwrap();
+            let documentation = compiler_known_types::documentation(&declaration.name).unwrap();
             for case in &declaration.cases {
                 assert!(documentation.contains(&format!("case {}", case.name)));
                 for field in &case.payload {
@@ -6883,7 +6827,7 @@ function main(): void
                 .contains(&documentation));
         }
         let operations =
-            compiler_known_type_documentation(doriac::compiler_known_io::IO_OPERATION).unwrap();
+            compiler_known_types::documentation(doriac::compiler_known_io::IO_OPERATION).unwrap();
         for case in [
             "Close",
             "Register",
@@ -6904,7 +6848,7 @@ function main(): void
             );
         }
         let targets =
-            compiler_known_type_documentation(doriac::compiler_known_io::IO_TARGET).unwrap();
+            compiler_known_types::documentation(doriac::compiler_known_io::IO_TARGET).unwrap();
         assert!(targets.contains("case File(string $path);"));
         assert!(targets.contains("case ReadinessSet;"));
         assert!(targets.contains("case TransferPlan;"));
@@ -6923,12 +6867,7 @@ function main(): void
             .chain(doriac::compiler_known_time::CANONICAL_TYPES)
             .chain(doriac::compiler_known_concurrency::CANONICAL_TYPES)
         {
-            let (source, span, kind) = compiler_known_declaration(name).unwrap();
-            if doriac::compiler_known_concurrency::CANONICAL_TYPES.contains(&name) {
-                assert_eq!(source, doriac::compiler_known_concurrency::SOURCE_TEXT);
-                assert_eq!(span.source, doriac::compiler_known_concurrency::SOURCE_ID);
-            }
-            let declaration = &source[span.start..span.end];
+            let kind = compiler_known_types::completion_kind(name);
             let item = items.iter().find(|item| item["label"] == name).unwrap();
             assert_eq!(item["kind"], kind);
             let documentation = item["documentation"].as_str().unwrap();
@@ -6937,7 +6876,8 @@ function main(): void
                 assert!(!documentation.contains("__construct"));
                 analysis::inline_value_documentation(ty)
             } else {
-                declaration.to_string()
+                assert!(!documentation.contains("internal "), "{documentation}");
+                name.rsplit('\\').next().unwrap().to_string()
             };
             assert!(documentation.contains(expected.as_str()));
             assert_eq!(
@@ -6956,7 +6896,6 @@ function main(): void
             }
             if name == doriac::compiler_known_stream::STANDARD_STREAMS {
                 assert!(documentation.contains(analysis::STANDARD_STREAM_DOCUMENTATION));
-                assert_eq!(span.source, doriac::compiler_known_stream::SOURCE_ID);
             }
             if let Some(position) = analysis::file_position_documentation(name) {
                 assert!(documentation.contains(position));
@@ -6992,7 +6931,7 @@ function main(): void
             assert!(hover_at_offset(&format!("{short} $value;"), 0).is_none());
         }
         let io_error =
-            compiler_known_type_documentation(doriac::compiler_known_io::IO_ERROR).unwrap();
+            compiler_known_types::documentation(doriac::compiler_known_io::IO_ERROR).unwrap();
         assert!(io_error.contains("transferredByteCount"));
         assert!(io_error.contains("including zero"));
         assert!(analysis::file_position_documentation("ReadableFile").is_none());
@@ -7002,7 +6941,9 @@ function main(): void
         )
         .is_none());
         assert!(analysis::writable_file_documentation("App\\WritableFile").is_none());
-        assert!(compiler_known_declaration("App\\Concurrency\\CancellationSource").is_none());
+        assert!(
+            compiler_known_types::documentation("App\\Concurrency\\CancellationSource").is_none()
+        );
     }
 
     #[test]
@@ -7025,7 +6966,7 @@ function main(): void
                 "observedReadKey",
             ),
         ] {
-            let documentation = compiler_known_type_documentation(name).unwrap();
+            let documentation = compiler_known_types::documentation(name).unwrap();
             assert!(documentation.contains(expected));
             assert!(documentation.contains(analysis::INLINE_COPY_DOCUMENTATION));
             assert!(documentation.contains(analysis::TRANSFER_KEY_LOOKUP_FAILURE_DOCUMENTATION));
@@ -7046,14 +6987,13 @@ function main(): void
             assert!(documentation.contains(observed));
             assert!(!documentation.contains(absent));
             assert!(documentation.contains("without retaining group, storage, or source loans"));
-            assert!(documentation
-                .contains("Tooling validation and pinned-compiler integration remain pending"));
+            assert!(!documentation.contains("pending"));
             assert!(!documentation.contains("`path`"));
             assert!(!documentation.contains(other));
             assert!(!documentation.contains(analysis::REGISTRATION_KEY_DOCUMENTATION));
             assert!(!documentation.contains("__construct"));
         }
-        let documentation = compiler_known_type_documentation(TRANSFER_PLAN).unwrap();
+        let documentation = compiler_known_types::documentation(TRANSFER_PLAN).unwrap();
         for signature in [
             "static function read<",
             "consuming function andReadFrom<",
@@ -7081,10 +7021,7 @@ function main(): void
     #[test]
     fn transfer_group_reuse_names_come_from_compiler_declarations() {
         let name = "Doria\\Std\\Io\\TransferGroup";
-        let (source, span, _) = compiler_known_declaration(name)
-            .expect("approved group requires a real compiler-owned declaration");
-        let declaration = &source[span.start..span.end];
-        let documentation = compiler_known_type_documentation(name).unwrap();
+        let documentation = compiler_known_types::documentation(name).unwrap();
         let completions = completion_items();
         let item = completions["items"]
             .as_array()
@@ -7092,11 +7029,8 @@ function main(): void
             .iter()
             .find(|item| item["label"] == name)
             .unwrap();
-        assert!(documentation.contains(declaration));
-        assert!(item["documentation"]
-            .as_str()
-            .unwrap()
-            .contains(declaration));
+        assert_eq!(item["documentation"], documentation);
+        let declaration = documentation;
         let class = doriac::compiler_known_stream::declarations()
             .items
             .iter()
@@ -10887,14 +10821,17 @@ function main(): void {}
             .all(|edit| edit["newText"] == "$uri"));
         assert_eq!(parameter_edits[app_uri][0]["newText"], "uri");
 
-        for marker in ["Test", "PHPExport"] {
+        for (marker, meaning) in [
+            ("Test", "`baton test` runs"),
+            ("PHPExport", "Metadata Only"),
+        ] {
             let offset = app.find(marker).unwrap();
             let marker_hover = server
                 .hover(Some(&params_at(app_uri, app, offset)))
                 .expect("compiler-known marker hover");
             assert!(marker_hover["contents"]["value"]
                 .as_str()
-                .is_some_and(|value| value.contains("Metadata Only")));
+                .is_some_and(|value| value.contains(meaning)));
             assert_eq!(
                 server.rename(Some(&json!({
                     "textDocument": { "uri": app_uri },

@@ -480,6 +480,7 @@ function writeGeneric<T implements Value>(writable T $generic, int $next): void 
             &[],
             doriac::compiler_known_stream::SOURCE_ID,
             None,
+            Default::default(),
             Vec::new(),
         );
         let mut saw_intrinsic = false;
@@ -995,7 +996,13 @@ function inspect<T implements {constraints}>(T $receiver): int {{ return $receiv
                 assert_eq!(requirement.origins.len(), 2);
                 assert_eq!(
                     item.documentation.as_deref(),
-                    Some(interface_requirement_documentation(requirement).as_str())
+                    Some(
+                        interface_requirement_documentation(
+                            requirement,
+                            &CallablePresentation::default()
+                        )
+                        .as_str()
+                    )
                 );
             }
             assert!(!completions.iter().any(|item| item.label == "clash"));

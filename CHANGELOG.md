@@ -6,6 +6,41 @@ This project follows the Doria toolchain CalVer.
 
 ## Unreleased
 
+- Unsafe code and foreign functions have editor help everywhere the language
+  has them:
+  - Hovers describe `unsafe`, `extern "C"` blocks, foreign functions, structs
+    and unions, `declare(unsafe: ...)`, and every type in `Doria\Std\Ffi`:
+    pointers, C boundary types, owned foreign strings and handles. A foreign
+    function shows the C symbol it binds and its library; a foreign struct or
+    union shows its size and alignment.
+  - `ArrayRegion<T>` and `WritableArrayRegion<T>` have hovers, completion and
+    signature help.
+  - The `@safety` text of an unsafe function or an `extern "C"` block appears
+    as **Safety** in hover, completion and signature help, so the caller's
+    obligations are visible where the call is written.
+  - Members that take type arguments, such as `Pointer::cast<int32>($address)`,
+    show the types of that call.
+  - Foreign fields work with go to definition, find references and rename,
+    including the named arguments of a construction in another file.
+  - Documentation templates add `@safety` for unsafe and foreign functions and
+    `@var` for foreign fields.
+- Types that need no import, such as `List`, `Dictionary`, `mixed` and `Error`,
+  have documentation in completion, and the same hover inside a namespace as
+  outside one.
+- A hover says each thing once. A name used from another file could show the
+  same documentation twice.
+- Closure hovers name PHP output beside the debug and native targets. They said
+  PHP output ran a closure only when the program's types and operations were
+  supported; it runs every valid program.
+- Hovers for the standard streams say what happens when a program starts without
+  them, and the `panic` hover names the call path it prints.
+- Attribute hovers show the targets an attribute accepts in words and what an
+  attribute the compiler provides does. The hover of `#[Test]` says that
+  `baton test` runs the function.
+- Removed: rename on members the compiler provides, such as `$list->count`. It
+  rewrote the use and left a program that did not compile.
+- Removed: the compiler's internal members and bodies from the hovers of
+  standard-library types, and the heading "Declared compiler-known contract".
 - VS Code and JetBrains highlight a float literal with an exponent, such as
   `1e20`, `1E20`, `1.5e-3` or `1.5e+3`, as one number. VS Code left `1e20`
   unhighlighted and JetBrains split it into a number and a name. An

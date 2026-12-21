@@ -37,9 +37,8 @@ checked effects, and nullability; it does not reduce those values to a generic
 callable label. Ordinary language-server analysis publishes no `E0641` for valid closures because the
 pinned compiler has completed every accepted route; the server does not suppress
 that historical, reserved diagnostic. Closure
-programs execute through the compiler's debug and native targets and, for the
-supported compatibility surface, the PHP backend. PHP remains a secondary
-compatibility backend and its unrelated limitations remain in force. Completion
+programs execute through the compiler's debug and native targets and its PHP
+output. Completion
 offers `map`, `filter`, and `reduce` only for resolved `List<T>` receivers, while
 semantic hover presents the compiler's concrete callback, result, access, and
 checked-effect facts. Diagnostics remain compiler-owned. Other collection

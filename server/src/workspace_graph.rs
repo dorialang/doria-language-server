@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use doriac::build_plan::{
     BuildPlan, BuildPlanDocument, CompilerOptions, CompilerTarget, Package, SelectedTarget, Source,
@@ -19,7 +20,7 @@ use doriac::source_provider::{
     ProvidedSource, SourceProvider, SourceProviderError, SourceRequest,
 };
 
-use crate::analysis::{AnalysisSnapshot, GraphSourceFacts};
+use crate::analysis::{AnalysisSnapshot, CallablePresentation, GraphSourceFacts};
 use crate::file_uri::{file_uri_to_path, path_to_file_uri};
 use crate::project::{ProjectDocument, SourceEditPolicy};
 
@@ -150,6 +151,15 @@ pub(crate) fn analyze_open_graph(
         })?;
     let graph = update.graph;
     let analysis = session.analyze_graph(&graph);
+    let presentation = Arc::new(CallablePresentation::new(
+        &analysis.semantic_info,
+        graph.sources.values().map(|source| {
+            analysis
+                .authored_sources
+                .get(&source.identity.0)
+                .unwrap_or(&source.authored)
+        }),
+    ));
     let mut documents = HashMap::new();
     for source in graph.sources.values() {
         let Some(uri) = uri_by_identity.get(&source.identity.0) else {
@@ -171,6 +181,7 @@ pub(crate) fn analyze_open_graph(
                 &source.identity,
             ),
             visible_packages: visible_packages(&graph, source),
+            presentation: Arc::clone(&presentation),
         };
         let snapshot = AnalysisSnapshot::from_graph_source(
             &source.source.text,
@@ -279,6 +290,15 @@ pub(crate) fn analyze_project_graph(
         })?;
     let graph = update.graph;
     let analysis = session.analyze_graph(&graph);
+    let presentation = Arc::new(CallablePresentation::new(
+        &analysis.semantic_info,
+        graph.sources.values().map(|source| {
+            analysis
+                .authored_sources
+                .get(&source.identity.0)
+                .unwrap_or(&source.authored)
+        }),
+    ));
     let mut documents = HashMap::new();
     let mut source_uris = HashMap::new();
     for source in graph.sources.values() {
@@ -307,6 +327,7 @@ pub(crate) fn analyze_project_graph(
                 &source.identity,
             ),
             visible_packages: visible_packages(&graph, source),
+            presentation: Arc::clone(&presentation),
         };
         let snapshot = AnalysisSnapshot::from_graph_source(
             &source.source.text,

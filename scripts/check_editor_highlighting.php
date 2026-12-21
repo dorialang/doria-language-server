@@ -2017,8 +2017,8 @@ function check_stage30f_callable_alignment(): void
             str_contains($lspText, 'ListAlgorithmCallInfo') &&
             str_contains($lspText, 'list_algorithm_calls') &&
             str_contains($lspText, 'Transforms each element in insertion order and returns a new List') &&
-            str_contains($lspText, 'Executable In Debug And Native Targets') &&
-            str_contains($lspText, "Explicit closure lowering is available when the program's value families and operations are supported by the PHP backend") &&
+            str_contains($lspText, 'Debug And Native Targets And PHP Output') &&
+            !str_contains($lspText, '**PHP compatibility:**') &&
             !str_contains($lspText, 'Executable In Debug, Native, And PHP Compatibility Targets') &&
             !str_contains($lspText, 'PHP Compatibility Lands In Stage 30f') &&
             !str_contains($lspText, 'Stage 30b checks') &&
@@ -2076,7 +2076,8 @@ function check_stage30f_callable_alignment(): void
             str_contains($readmeText, 'E0641') &&
             str_contains($readmeText, 'historical, reserved diagnostic') &&
             str_contains($readmeText, 'does not suppress') &&
-            str_contains($readmeText, 'supported compatibility surface') &&
+            str_contains($readmeText, 'native targets and its PHP') &&
+            !str_contains($readmeText, 'supported compatibility surface') &&
             str_contains($readmeText, '`map`, `filter`, and `reduce` only for resolved `List<T>` receivers') &&
             !str_contains($readmeText, 'Stage 30 remains incomplete') &&
             !str_contains($readmeText, 'Stage 30h is next') &&

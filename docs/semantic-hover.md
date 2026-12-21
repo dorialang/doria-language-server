@@ -105,18 +105,15 @@ type-only function syntax do not receive `E0641`; invalid closures receive their
 specific semantic diagnostic without a redundant execution boundary. `E0641`
 is historical and reserved; the server does not filter or suppress it. Stage 30
 is complete. Semantic closure hovers
-identify debug and native execution for a valid closure. They describe explicit
-PHP closure lowering separately and condition it on the program's value families
-and operations being supported by the PHP backend; target-neutral analysis does
-not claim per-closure PHP compatibility. On a resolved `List<T>`, completion
+name the debug and native targets and PHP output for a valid closure. On a
+resolved `List<T>`, completion
 offers `map`, `filter`, and `reduce`, and call hover renders the compiler's
 concrete specialized callback and result types, selected readonly or writable
 repeatable access, required checked effects, ambient I/O effects, unchanged-source
 contract, and owned result.
 The server consumes `ListAlgorithmCallInfo`; it does not infer callback effects
 or reconstruct an algorithm type checker. Other collection families do not
-receive these algorithms. PHP remains a secondary compatibility backend with
-independent limitations. Stages 31 through 34 are complete. Stage 35 interfaces
+receive these algorithms. Stages 31 through 34 are complete. Stage 35 interfaces
 and trait declarations, graphs, and conformance are implemented in Slice 1;
 Slice 2 implements interface values, erased calls, and shared interface payloads. Requirement hovers
 show authored receiver, parameter ownership, generics, and checked effects
@@ -260,7 +257,27 @@ server provides their contract documentation without inventing a definition loca
 compiler-owned typed byte metadata. Member completion, hover and signature help
 share its parameter names, result types and receiver access requirements. Region
 documentation distinguishes borrowed source provenance from owned storage; a
-region is not presented as a synthetic owning class.
+region is not presented as a synthetic owning class. `ArrayRegion<T>` and
+`WritableArrayRegion<T>` need no import and show their element type wherever the
+compiler has resolved it.
+
+Pointers, C boundary types, owned foreign strings and handles read the
+compiler's member tables (`pointer_intrinsics`, `foreign`, `foreign_strings`,
+`foreign_handles`). A call's hover and signature carry the types of that call,
+so `Pointer::cast<int32>($address)` shows `Pointer<int32>`.
+
+A foreign function's hover names the C symbol it binds, the library that holds
+it, whether it saves a system code, and the unsafe context every call needs. A
+foreign struct or union shows its fields and its size and alignment on this
+target; `SIZE` and `ALIGNMENT` are offered after `Name::`, and each field works
+with completion, navigation, references and rename, including where a
+construction names it.
+
+The `@safety` text of an unsafe function, or of the `extern "C"` block that
+declares a foreign function, appears as **Safety** in the function's hover, in
+its completion item and in signature help at every call, in the same file and in
+others. Text on a block applies to each function in it, together with the
+function's own.
 
 The `Doria\Std\Io` stream declarations use ordinary compiler nominal, member,
 and requirement facts. Completion and hover retain the exact
@@ -925,7 +942,8 @@ identifiers return no semantic hover.
 `textDocument/signatureHelp` uses the same compiler-resolved callable records as
 hover. Free functions, instance methods, static methods, and constructors show
 parameter and return types together with any declared `throws` entries in source
-order. The server does not reconstruct or alphabetize the compiler's checked-error
+order, and the `@safety` text of an unsafe function as documentation. The server
+does not reconstruct or alphabetize the compiler's checked-error
 effects. Constructor signatures preserve authored `internal`, `override`, and
 `parameter` roles. A clause-free `main` hover remains clause-free rather than synthesizing
 the compiler's inferred effective set as source syntax.
@@ -947,14 +965,17 @@ function greet(string $name): string
 }
 ```
 
-Hover preserves the summary and body text and presents `@param`, `@return`, and
-`@throws` tags in dedicated Markdown sections. Unknown tags remain visible instead
+Hover preserves the summary and body text and presents `@param`, `@return`,
+`@throws`, and `@safety` tags in dedicated Markdown sections. Unknown tags
+remain visible instead
 of being discarded.
 
 Both editor clients request documentation-comment generation from `doria-lsp`.
 Pressing Enter after `/**` creates a PHPDoc-compatible block for the next compiler
 declaration and pre-fills the tags that declaration requires: `@template`,
-`@param`, `@return`, source-ordered `@throws`, and `@var`. Parameter tags preserve
+`@param`, `@return`, source-ordered `@throws`, and `@var`. An `unsafe function`,
+an `extern "C"` block and each function in one also get `@safety`, for what the
+caller must ensure. Parameter tags preserve
 Doria's `internal`, `take`, and `writable` modifiers. The server reads these facts
 from the compiler AST; the VS Code and JetBrains clients do not maintain their own
 signature parsers. Ordinary `/*` comments receive the same leading-asterisk block

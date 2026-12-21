@@ -1,17 +1,18 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use doriac::ast::{
     Block, ClassDecl, ClassMember, ConstructorParameterRole, ControlFlowFinally, DoWhileStmt,
-    ElseBranch, EnumDecl, Expr, ForIncrement, ForInitializer, FunctionDecl, GivenPrelude, IfStmt,
-    Item, MatchMode, MatchOrigin, MatchPattern, MemberAccess, NominalCondition, Param, Program,
-    StaticQualifier, Stmt, TryStmt, VarDecl, WhenExpression, WhileStmt,
+    ElseBranch, EnumDecl, Expr, ForIncrement, ForInitializer, ForeignAggregateDecl, FunctionDecl,
+    FunctionLinkage, GivenPrelude, IfStmt, Item, MatchMode, MatchOrigin, MatchPattern,
+    MemberAccess, NominalCondition, Param, Program, StaticQualifier, Stmt, TryStmt, VarDecl,
+    WhenExpression, WhileStmt,
 };
 use doriac::attributes::{
     AttributeApplication, AttributeClassIdentity, AttributeClassSchema, AttributeSemanticInfo,
     AttributeTarget, AttributeValue, AttributeValueKind,
 };
-use doriac::byte_intrinsics::{self, ByteIntrinsic, ByteMemberKind};
 use doriac::diagnostics::{Diagnostic, DiagnosticSeverity, LabelRole};
 use doriac::enums::{EnumBackingType, EnumBackingValue};
 use doriac::lexer::{Token, TokenKind};
@@ -45,9 +46,18 @@ use doriac::types::{
     ClassType, FunctionInvocationMode, ResolvedType, SharedHandleKind, TypeRef, TypeRegistry,
 };
 
+mod callable_presentation;
+mod foreign_declarations;
+mod intrinsic_members;
 mod property_hooks;
+mod source_documentation;
+pub(crate) use callable_presentation::CallablePresentation;
 use doriac::property_hooks::{member_callables, PropertyHookContext};
+use foreign_declarations::ForeignAggregates;
+pub(crate) use intrinsic_members::companion_member_hover;
+use intrinsic_members::{IntrinsicMember, IntrinsicMemberKind};
 use property_hooks::PropertyAccessorNavigation;
+use source_documentation::SourceDocumentation;
 
 const SEMANTIC_TOKEN_FUNCTION: u32 = 3;
 const SEMANTIC_TOKEN_TYPE: u32 = 1;
@@ -177,6 +187,9 @@ struct DocumentationTarget {
     tags: Vec<String>,
 }
 
+/// Introduces what the caller of an unsafe function must ensure.
+const SAFETY_TAG: &str = "@safety";
+
 fn documentation_targets(program: &Program) -> Vec<DocumentationTarget> {
     let mut targets = Vec::new();
     for item in &program.items {
@@ -223,12 +236,20 @@ fn documentation_targets(program: &Program) -> Vec<DocumentationTarget> {
             // The declarations of a block follow it as functions.
             Item::ExternBlock(block) => targets.push(DocumentationTarget {
                 start: block.span.start,
-                tags: Vec::new(),
+                tags: vec![SAFETY_TAG.to_string()],
             }),
-            Item::ForeignAggregate(aggregate) => targets.push(DocumentationTarget {
-                start: aggregate.span.start,
-                tags: Vec::new(),
-            }),
+            Item::ForeignAggregate(aggregate) => {
+                targets.push(DocumentationTarget {
+                    start: aggregate.span.start,
+                    tags: Vec::new(),
+                });
+                targets.extend(aggregate.fields.iter().flatten().map(|field| {
+                    DocumentationTarget {
+                        start: field.span.start,
+                        tags: vec![format!("@var {}", field.ty)],
+                    }
+                }));
+            }
             Item::Statement(_) => {}
         }
     }
@@ -276,6 +297,9 @@ fn function_documentation_target(function: &FunctionDecl) -> DocumentationTarget
                 .iter()
                 .map(|entry| format!("@throws {}", entry.ty)),
         );
+    }
+    if function.unsafe_span.is_some() || function.linkage.is_foreign() {
+        tags.push(SAFETY_TAG.to_string());
     }
     DocumentationTarget {
         start: function.span.start,
@@ -361,6 +385,8 @@ pub(crate) struct GraphSourceFacts {
     pub(crate) global_symbols: GlobalSymbolFacts,
     /// The packages whose declarations the source may name.
     pub(crate) visible_packages: BTreeSet<String>,
+    /// How every callable of the graph reads, shared by its sources.
+    pub(crate) presentation: Arc<CallablePresentation>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -394,9 +420,10 @@ pub(crate) struct AnalysisSnapshot {
     attribute_parameter_occurrences: Vec<AttributeParameterOccurrence>,
     symbols: Vec<Symbol>,
     occurrences: Vec<Occurrence>,
+    foreign_aggregates: Arc<ForeignAggregates>,
     /// Class-name span in a `new` expression, and the constructor it calls.
     constructor_references: Vec<(Span, usize)>,
-    parameter_presentation: ParameterPresentation,
+    presentation: Arc<CallablePresentation>,
     member_receivers: Vec<MemberReceiver>,
     static_receivers: Vec<StaticReceiver>,
     class_members: HashMap<String, Vec<ClassMemberCompletion>>,
@@ -524,6 +551,8 @@ struct Symbol {
     local_name: Option<String>,
     parameter_names: Vec<String>,
     parameter_symbols: Vec<Option<usize>>,
+    /// What a caller must uphold, for a callable that states it.
+    safety: Option<String>,
     kind: SymbolKind,
 }
 
@@ -576,7 +605,8 @@ struct StaticReceiver {
 
 #[derive(Debug, Clone)]
 enum StaticReceiverKind {
-    Byte(ResolvedType),
+    /// A compiler-known type, or a foreign struct or union, by canonical name.
+    Companion(String),
     Enum(String),
     Class {
         receiver: ClassType<ResolvedType>,
@@ -617,6 +647,8 @@ struct CallArgumentContext {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SignatureHelp {
     pub(crate) label: String,
+    /// The Safety section of the callable, when it has one.
+    pub(crate) documentation: Option<String>,
     pub(crate) active_parameter: usize,
 }
 
@@ -635,6 +667,7 @@ struct PresentedCall {
     span: Span,
     arguments: Vec<CallArgumentContext>,
     label: String,
+    documentation: Option<String>,
     parameter_names: Vec<String>,
 }
 
@@ -642,6 +675,7 @@ impl PresentedCall {
     fn signature_help(&self, offset: usize) -> SignatureHelp {
         SignatureHelp {
             label: self.label.clone(),
+            documentation: self.documentation.clone(),
             active_parameter: self
                 .arguments
                 .iter()
@@ -874,6 +908,7 @@ impl AnalysisSnapshot {
             &tokens,
             SourceId::default(),
             Some(&analysis.info),
+            Arc::new(CallablePresentation::new(&analysis.info, [&program])),
             analysis.diagnostics,
         )
         .build(&program);
@@ -895,13 +930,20 @@ impl AnalysisSnapshot {
             context,
             global_symbols,
             visible_packages,
+            presentation,
         } = facts;
         let source = SourceFile::with_id(source_id, context.source.0.clone(), text.to_string());
         let tokens = doriac::lexer::Lexer::new(&source).lex().unwrap_or_default();
         let directive_semantic_tokens = directive_semantic_tokens(program);
-        let mut snapshot =
-            SnapshotBuilder::new(text, &tokens, source_id, Some(semantic_info), diagnostics)
-                .build(program);
+        let mut snapshot = SnapshotBuilder::new(
+            text,
+            &tokens,
+            source_id,
+            Some(semantic_info),
+            presentation,
+            diagnostics,
+        )
+        .build(program);
         snapshot.compilation_context = context;
         snapshot.global_symbols = global_symbols;
         snapshot.visible_packages = visible_packages;
@@ -1571,6 +1613,7 @@ impl AnalysisSnapshot {
             receiver,
             context.receiver_span,
             context.writable_payload_access,
+            &self.presentation,
         ) {
             return completions;
         }
@@ -1580,11 +1623,16 @@ impl AnalysisSnapshot {
         if matches!(receiver, ResolvedType::String) {
             return string_property_completions();
         }
-        if matches!(receiver, ResolvedType::Bytes | ResolvedType::ByteRegion(_)) {
-            return byte_completions(receiver, context.writable_payload_access, false);
+        if let Some(fields) = self.foreign_aggregates.field_completions(receiver) {
+            return fields;
         }
+        let intrinsics = intrinsic_members::instance_completions(
+            receiver,
+            context.writable_payload_access,
+            &self.foreign_aggregates,
+        );
         let ResolvedType::SharedHandle(kind, payload) = receiver else {
-            return Vec::new();
+            return intrinsics;
         };
         let mut completions = match kind {
             SharedReference => vec![
@@ -1609,6 +1657,7 @@ impl AnalysisSnapshot {
             }
             ReadonlySharedReferenceAccess | WritableSharedReferenceAccess => Vec::new(),
         };
+        completions.extend(intrinsics);
 
         let forwards_payload = matches!(
             kind,
@@ -1620,15 +1669,23 @@ impl AnalysisSnapshot {
         let writable = context.writable_payload_access;
         if let ResolvedType::Class(class) = payload.as_ref() {
             completions.extend(self.class_member_completions(class, writable, context));
-        } else if let Some(members) =
-            interface_member_completions(&self.contracts, payload, context.receiver_span, writable)
-        {
+        } else if let Some(members) = interface_member_completions(
+            &self.contracts,
+            payload,
+            context.receiver_span,
+            writable,
+            &self.presentation,
+        ) {
             completions.extend(members);
         } else if kind.is_access() {
             if matches!(payload.as_ref(), ResolvedType::String) {
                 completions.extend(string_property_completions());
             } else {
-                completions.extend(byte_completions(payload, writable, false));
+                completions.extend(intrinsic_members::instance_completions(
+                    payload,
+                    writable,
+                    &self.foreign_aggregates,
+                ));
             }
         }
         let mut labels = HashSet::new();
@@ -1666,13 +1723,18 @@ impl AnalysisSnapshot {
                         Some(ReceiverMode::Readonly) | None => "",
                     }
                 );
+                let prefix = if self.presentation.is_unsafe(candidate.declaration) {
+                    format!("{prefix}unsafe ")
+                } else {
+                    prefix
+                };
                 let signature = semantic_callable_signature(
                     &format!("{}::{}", candidate.trait_type, candidate.name),
                     &candidate.generic_parameters,
                     &candidate.signature,
                     &candidate.checked_effects,
                     &HashMap::new(),
-                    &self.parameter_presentation,
+                    &self.presentation,
                 );
                 let mut documentation = callable_details_documentation(
                     Some(&candidate.signature),
@@ -1741,7 +1803,11 @@ impl AnalysisSnapshot {
         method: Option<HierarchyMethodContext>,
     ) -> Vec<SemanticCompletion> {
         match &context.receiver {
-            StaticReceiverKind::Byte(receiver) => byte_completions(receiver, false, true),
+            StaticReceiverKind::Companion(name) => {
+                let mut completions = intrinsic_members::static_completions(name);
+                completions.extend(self.foreign_aggregates.constant_completions(name));
+                completions
+            }
             StaticReceiverKind::Enum(name) => self
                 .enum_case_completions
                 .get(name)
@@ -1872,7 +1938,7 @@ impl AnalysisSnapshot {
             member,
             &HashMap::new(),
             self.property_backing_fields.get(&member.declaration),
-            &self.parameter_presentation,
+            &self.presentation,
         );
         if availability == MemberAvailability::RequiresTypeArguments {
             let condition = self
@@ -1915,6 +1981,10 @@ impl AnalysisSnapshot {
         {
             append_documentation(&mut completion.documentation, documentation);
         }
+        append_safety(
+            &mut completion.documentation,
+            self.presentation.safety(member.declaration),
+        );
         if let Some(origin) = self
             .composition_origins
             .iter()
@@ -2002,6 +2072,10 @@ impl AnalysisSnapshot {
                 .signature
                 .clone()
                 .unwrap_or_else(|| symbol.signature.clone()),
+            documentation: symbol
+                .safety
+                .as_deref()
+                .map(source_documentation::safety_section),
             parameter_names: symbol.parameter_names.clone(),
         })
     }
@@ -2162,6 +2236,13 @@ impl AnalysisSnapshot {
         if matches!(kind, SymbolKind::Keyword | SymbolKind::TypeParameter) {
             return None;
         }
+        // A name with no declaration here belongs to the compiler or to
+        // another file, so this file alone cannot rename it.
+        if !self.occurrences.iter().any(|occurrence| {
+            occurrence.symbol == symbol && occurrence.role == OccurrenceRole::Declaration
+        }) {
+            return None;
+        }
         let bare_name = new_name.strip_prefix('$').unwrap_or(new_name);
         Some(
             self.occurrences
@@ -2217,6 +2298,7 @@ fn class_like_symbol_kind(kind: GlobalSymbolKind) -> bool {
             | GlobalSymbolKind::Enum
             | GlobalSymbolKind::Interface
             | GlobalSymbolKind::Trait
+            | GlobalSymbolKind::ForeignAggregate
             | GlobalSymbolKind::CompilerKnownType
             | GlobalSymbolKind::CompilerKnownAttribute
     )
@@ -2250,7 +2332,19 @@ fn directive_semantic_tokens(program: &Program) -> Vec<(Span, u32)> {
     const NAMESPACE: u32 = 5;
     const STRING: u32 = 6;
 
+    const PROPERTY: u32 = 2;
+
     let mut tokens = Vec::new();
+    for directive in &program.directives {
+        tokens.push((directive.keyword_span, KEYWORD));
+        tokens.push((directive.key.span, PROPERTY));
+        tokens.push((directive.value_span, STRING));
+    }
+    for item in &program.items {
+        if let Item::ForeignAggregate(aggregate) = item {
+            tokens.push((aggregate.keyword_span, KEYWORD));
+        }
+    }
     if let Some(namespace) = &program.namespace {
         tokens.push((namespace.keyword_span, KEYWORD));
         tokens.extend(
@@ -2477,7 +2571,7 @@ struct SnapshotBuilder<'a> {
     symbols: Vec<Symbol>,
     occurrences: Vec<Occurrence>,
     constructor_references: Vec<(Span, usize)>,
-    parameter_presentation: ParameterPresentation,
+    presentation: Arc<CallablePresentation>,
     classes: HashMap<String, usize>,
     contract_types: HashMap<String, usize>,
     error_classes: HashSet<String>,
@@ -2515,6 +2609,11 @@ struct SnapshotBuilder<'a> {
     hierarchy_members: Vec<HierarchyMember>,
     statement_expression_span: Option<Span>,
     when_depth: usize,
+    foreign_aggregates: Arc<ForeignAggregates>,
+    /// The start of a declaration's attributes, by the declaration's start.
+    attribute_starts: HashMap<usize, usize>,
+    /// The canonical name of the type each authored name in this file reaches.
+    type_references: HashMap<Span, &'a str>,
 }
 
 impl<'a> SnapshotBuilder<'a> {
@@ -2523,8 +2622,25 @@ impl<'a> SnapshotBuilder<'a> {
         tokens: &'a [Token],
         source_id: SourceId,
         semantic_info: Option<&'a SemanticInfo>,
+        presentation: Arc<CallablePresentation>,
         diagnostics: Vec<Diagnostic>,
     ) -> Self {
+        let type_references = semantic_info
+            .into_iter()
+            .flat_map(|info| &info.global_symbols.references)
+            .filter(|reference| {
+                reference.source_span.source == source_id
+                    && class_like_reference_role(reference.role)
+            })
+            .map(|reference| {
+                (
+                    reference.source_span,
+                    reference.symbol_id.qualified_name.as_str(),
+                )
+            })
+            .collect();
+        let foreign_aggregates =
+            Arc::new(semantic_info.map_or_else(ForeignAggregates::default, ForeignAggregates::new));
         Self {
             text,
             tokens,
@@ -2534,9 +2650,7 @@ impl<'a> SnapshotBuilder<'a> {
             symbols: Vec::new(),
             occurrences: Vec::new(),
             constructor_references: Vec::new(),
-            parameter_presentation: semantic_info
-                .map(ParameterPresentation::from_semantic_info)
-                .unwrap_or_default(),
+            presentation,
             classes: HashMap::new(),
             contract_types: HashMap::new(),
             error_classes: HashSet::new(),
@@ -2574,10 +2688,26 @@ impl<'a> SnapshotBuilder<'a> {
             hierarchy_members: Vec::new(),
             statement_expression_span: None,
             when_depth: 0,
+            foreign_aggregates,
+            attribute_starts: HashMap::new(),
+            type_references,
         }
     }
 
+    /// The canonical name of the type written as `name` at `span`.
+    fn canonical_type_name<'name>(&'name self, name: &'name str, span: Span) -> &'name str {
+        self.type_references.get(&span).copied().unwrap_or(name)
+    }
+
     fn build(mut self, program: &Program) -> AnalysisSnapshot {
+        self.attribute_starts = program
+            .attributes
+            .iter()
+            .filter_map(|attachment| {
+                let first = attachment.groups.first()?;
+                Some((attachment.target.target_span.start, first.open_span.start))
+            })
+            .collect();
         self.collect_declarations(program);
         self.collect_semantic_only_declarations();
         self.collect_references(program);
@@ -2686,7 +2816,8 @@ impl<'a> SnapshotBuilder<'a> {
             symbols: self.symbols,
             occurrences: self.occurrences,
             constructor_references: self.constructor_references,
-            parameter_presentation: self.parameter_presentation,
+            presentation: self.presentation,
+            foreign_aggregates: self.foreign_aggregates,
             member_receivers: self.member_receivers,
             static_receivers: self.static_receivers,
             class_members: self.class_members,
@@ -3249,7 +3380,7 @@ impl<'a> SnapshotBuilder<'a> {
                             ClassMember::Property(property) => self.collect_authored_property(
                                 &trait_decl.name,
                                 property,
-                                phpdoc_before(self.text, property.span.start),
+                                self.documentation_before(property.span).markdown(),
                                 PropertyHookContext::Trait,
                             ),
                             ClassMember::Constant(constant) => {
@@ -3274,23 +3405,19 @@ impl<'a> SnapshotBuilder<'a> {
                         self.collect_authored_property(
                             &interface.name,
                             property,
-                            phpdoc_before(self.text, property.span.start),
+                            self.documentation_before(property.span).markdown(),
                             PropertyHookContext::Interface,
                         );
                     }
                 }
                 Item::Function(function) => {
-                    let selection_span = self.declaration_name_span(
-                        function.span,
-                        &function.name,
-                        TokenKind::Function,
-                    );
-                    let mut documentation = phpdoc_before(self.text, function.span.start);
+                    let mut documentation = self.documentation_before(function.span).markdown();
+                    self.append_linkage_documentation(&mut documentation, program, function);
                     self.append_callable_effect_documentation(&mut documentation, function.span);
                     self.append_callable_source_documentation(&mut documentation, function);
                     let symbol = self.add_declaration_symbol(
-                        selection_span,
-                        function_signature(function, None, &self.parameter_presentation),
+                        function.name_span,
+                        function_signature(function, None, &self.presentation),
                         documentation,
                         SymbolKind::Plain,
                     );
@@ -3298,7 +3425,127 @@ impl<'a> SnapshotBuilder<'a> {
                     self.callable_declarations.insert(function.span, symbol);
                     self.functions.insert(function.name.clone(), symbol);
                 }
+                Item::ForeignAggregate(aggregate) => self.collect_foreign_aggregate(aggregate),
                 _ => {}
+            }
+        }
+    }
+
+    /// States how a function crosses the C boundary, from the binding the
+    /// compiler derived from its declaration and block.
+    fn append_linkage_documentation(
+        &self,
+        documentation: &mut Option<String>,
+        program: &Program,
+        function: &FunctionDecl,
+    ) {
+        match function.linkage {
+            FunctionLinkage::Doria => {}
+            FunctionLinkage::CAbi { .. } => append_documentation(
+                documentation,
+                foreign_declarations::C_CALLABLE_DOCUMENTATION,
+            ),
+            FunctionLinkage::Foreign { .. } => {
+                let nonblocking = program
+                    .attributes
+                    .iter()
+                    .filter(|attachment| attachment.target.target_span == function.span)
+                    .flat_map(|attachment| &attachment.groups)
+                    .flat_map(|group| &group.attributes)
+                    .any(|attribute| {
+                        attribute.canonical_name.as_deref()
+                            == Some(doriac::compiler_known_ffi::NON_BLOCKING)
+                    });
+                append_documentation(
+                    documentation,
+                    &foreign_declarations::foreign_function_documentation(
+                        self.semantic_info
+                            .and_then(|info| info.foreign_bindings.get(&function.span)),
+                        nonblocking,
+                    ),
+                );
+            }
+        }
+    }
+
+    fn collect_foreign_aggregate(&mut self, declaration: &ForeignAggregateDecl) {
+        let aggregates = Arc::clone(&self.foreign_aggregates);
+        let owner = self.member_owner(&declaration.name, declaration.name_span, true);
+        let name = owner
+            .as_ref()
+            .map_or(declaration.name.as_str(), |owner| &owner.qualified_name);
+        let facts = aggregates.get(name);
+        let mut documentation = self.documentation_before(declaration.span).markdown();
+        append_documentation(
+            &mut documentation,
+            &foreign_declarations::aggregate_documentation(
+                declaration.kind,
+                declaration.fields.is_some(),
+                facts,
+            ),
+        );
+        let symbol = self.add_declaration_symbol(
+            declaration.name_span,
+            foreign_declarations::aggregate_signature(declaration),
+            documentation,
+            SymbolKind::Type,
+        );
+        self.classes.insert(declaration.name.clone(), symbol);
+        for field in declaration.fields.iter().flatten() {
+            let checked = facts
+                .and_then(|facts| facts.field(&field.name))
+                .map(|(_, field)| &field.ty);
+            let mut documentation = self.documentation_before(field.span).markdown();
+            if let Some(ty) = checked {
+                append_documentation(
+                    &mut documentation,
+                    &foreign_declarations::field_documentation(name, declaration.kind, ty),
+                );
+            }
+            let detail = checked.map_or_else(
+                || foreign_declarations::authored_field_signature(field),
+                |ty| foreign_declarations::field_signature(ty, &field.name),
+            );
+            let symbol = self.add_declaration_symbol(
+                field.name_span,
+                detail.clone(),
+                documentation.clone(),
+                SymbolKind::Variable,
+            );
+            self.class_property_symbols
+                .insert((name.to_string(), field.name.clone()), symbol);
+            self.record_member_occurrence(
+                &declaration.name,
+                &field.name,
+                MemberKind::Property,
+                field.name_span,
+                true,
+            );
+            if let Some(occurrence) = self
+                .member_occurrences
+                .last_mut()
+                .filter(|occurrence| occurrence.span == field.name_span)
+            {
+                occurrence.exact_declaration = Some(field.span);
+            }
+            if let Some(owner) = &owner {
+                self.hierarchy_members.push(HierarchyMember {
+                    owner: owner.clone(),
+                    name: field.name.clone(),
+                    kind: MemberKind::Property,
+                    declaration: field.span,
+                    detail,
+                    documentation,
+                    access: MemberAccess::External,
+                    is_static: false,
+                    writable_receiver: false,
+                    is_open: false,
+                    is_override: false,
+                    virtual_root: None,
+                    overridden_declaration: None,
+                    override_stub: None,
+                    body_span: None,
+                });
             }
         }
     }
@@ -3727,7 +3974,7 @@ impl<'a> SnapshotBuilder<'a> {
             .implements
             .iter()
             .any(|interface| interface.condition.is_none() && interface.ty.name == "Error");
-        let mut documentation = phpdoc_before(self.text, class.span.start);
+        let mut documentation = self.documentation_before(class.span).markdown();
         if let Some(hierarchy) = self
             .semantic_info
             .and_then(|info| info.class_hierarchy.get(&class.span))
@@ -3791,6 +4038,7 @@ impl<'a> SnapshotBuilder<'a> {
                     if method.availability.is_some() {
                         continue;
                     }
+                    let documentation = self.documentation_before(method.span).markdown();
                     self.class_members
                         .entry(class.name.clone())
                         .or_default()
@@ -3801,9 +4049,9 @@ impl<'a> SnapshotBuilder<'a> {
                                 detail: function_signature(
                                     method,
                                     Some(&class.name),
-                                    &self.parameter_presentation,
+                                    &self.presentation,
                                 ),
-                                documentation: phpdoc_before(self.text, method.span.start),
+                                documentation,
                             },
                             writable: method.writable_this,
                             internal: matches!(method.access, MemberAccess::Internal),
@@ -3814,7 +4062,7 @@ impl<'a> SnapshotBuilder<'a> {
                     let documentation = if conforms_to_error && property.name == "message" {
                         Some("Required externally accessible readonly message for the compiler-known `Error` contract.".to_string())
                     } else {
-                        phpdoc_before(self.text, property.span.start)
+                        self.documentation_before(property.span).markdown()
                     };
                     self.collect_authored_property(
                         &class.name,
@@ -3848,7 +4096,7 @@ impl<'a> SnapshotBuilder<'a> {
                             kind: MemberKind::Property,
                             declaration: property.span,
                             detail: format!("{} ${}", property.ty, property.name),
-                            documentation: phpdoc_before(self.text, property.span.start),
+                            documentation: self.documentation_before(property.span).markdown(),
                             access: property.access,
                             is_static: property.is_static,
                             writable_receiver: false,
@@ -3870,7 +4118,7 @@ impl<'a> SnapshotBuilder<'a> {
                             kind: MemberKind::Constant,
                             declaration: constant.span,
                             detail: format!("{}::{}", class.name, constant.name),
-                            documentation: phpdoc_before(self.text, constant.span.start),
+                            documentation: self.documentation_before(constant.span).markdown(),
                             access: constant.access,
                             is_static: true,
                             writable_receiver: false,
@@ -3891,7 +4139,7 @@ impl<'a> SnapshotBuilder<'a> {
         let symbol = self.add_declaration_symbol(
             constant.name_span,
             format!("{owner}::{}", constant.name),
-            phpdoc_before(self.text, constant.span.start),
+            self.documentation_before(constant.span).markdown(),
             SymbolKind::Plain,
         );
         self.class_constant_symbols
@@ -3970,7 +4218,7 @@ impl<'a> SnapshotBuilder<'a> {
                 .push((span, SEMANTIC_TOKEN_KEYWORD, 0));
         }
         self.collect_constructor_parameter_roles(class_name, method);
-        let mut documentation = phpdoc_before(self.text, method.span.start);
+        let mut documentation = self.documentation_before(method.span).markdown();
         self.append_callable_effect_documentation(&mut documentation, method.span);
         self.append_callable_source_documentation(&mut documentation, method);
         if method.body.as_block().is_none() {
@@ -3991,7 +4239,7 @@ impl<'a> SnapshotBuilder<'a> {
         let hierarchy_documentation = documentation.clone();
         let symbol = self.add_declaration_symbol(
             selection_span,
-            function_signature(method, Some(class_name), &self.parameter_presentation),
+            function_signature(method, Some(class_name), &self.presentation),
             documentation,
             SymbolKind::Plain,
         );
@@ -4012,7 +4260,7 @@ impl<'a> SnapshotBuilder<'a> {
                 name: method.name.clone(),
                 kind: MemberKind::Method,
                 declaration: method.span,
-                detail: function_signature(method, Some(class_name), &self.parameter_presentation),
+                detail: function_signature(method, Some(class_name), &self.presentation),
                 documentation: hierarchy_documentation,
                 access: hierarchy.access,
                 is_static: hierarchy.is_static,
@@ -4188,6 +4436,18 @@ impl<'a> SnapshotBuilder<'a> {
         }
     }
 
+    /// The documentation comment of the declaration at `declaration`, which
+    /// its attributes may follow.
+    fn documentation_before(&self, declaration: Span) -> SourceDocumentation {
+        let mut documentation = SourceDocumentation::before(self.text, declaration.start);
+        if documentation == SourceDocumentation::default() {
+            if let Some(start) = self.attribute_starts.get(&declaration.start) {
+                documentation = SourceDocumentation::before(self.text, *start);
+            }
+        }
+        documentation.with_safety(self.presentation.safety(declaration))
+    }
+
     fn append_callable_source_documentation(
         &self,
         documentation: &mut Option<String>,
@@ -4295,6 +4555,7 @@ impl<'a> SnapshotBuilder<'a> {
             local_name: None,
             parameter_names: Vec::new(),
             parameter_symbols: Vec::new(),
+            safety: None,
             kind,
         });
         symbol
@@ -4331,6 +4592,7 @@ impl<'a> SnapshotBuilder<'a> {
             local_name: None,
             parameter_names: Vec::new(),
             parameter_symbols: Vec::new(),
+            safety: None,
             kind,
         });
         self.occurrences.push(Occurrence {
@@ -4504,23 +4766,14 @@ impl<'a> SnapshotBuilder<'a> {
             .map(|parameter| parameter.name.clone())
             .collect();
         self.symbols[symbol].parameter_symbols = vec![None; function.params.len()];
+        self.symbols[symbol].safety = self
+            .presentation
+            .safety(function.span)
+            .map(ToString::to_string);
     }
 
     fn record_call_signature(&mut self, span: Span, args: &[doriac::ast::Argument], symbol: usize) {
-        let parameter_names = &self.symbols[symbol].parameter_names;
-        let parameter_name_refs = parameter_names
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        let argument_names = args
-            .iter()
-            .map(|argument| argument.name.as_ref().map(|name| name.text.as_str()))
-            .collect::<Vec<_>>();
-        let bound = doriac::arg_binding::bind_arguments(
-            &parameter_name_refs,
-            &vec![false; parameter_name_refs.len()],
-            &argument_names,
-        );
+        let bound = bind_arguments(&self.symbols[symbol].parameter_names, args);
         self.pending_named_argument_references
             .extend(args.iter().enumerate().filter_map(|(index, argument)| {
                 Some(PendingNamedArgumentReference {
@@ -4544,33 +4797,37 @@ impl<'a> SnapshotBuilder<'a> {
         });
     }
 
-    fn record_byte_call(
+    /// Records a call of a member the compiler's type model defines, with the
+    /// types this call gives it.
+    fn record_intrinsic_call(
         &mut self,
         member_span: Span,
         span: Span,
         args: &[doriac::ast::Argument],
-        receiver: &ResolvedType,
-        mut member: ByteIntrinsic,
+        member: IntrinsicMember,
     ) {
-        if let Some(result) = self
-            .semantic_info
-            .and_then(|info| info.expression_type(span))
-        {
-            if !matches!(result, ResolvedType::Unsupported) {
-                member.return_type = result.clone();
-            }
-        }
+        let parameter_names = member.parameter_names();
+        let bound = bind_arguments(&parameter_names, args);
+        let checked = |span: Span| {
+            self.semantic_info?
+                .expression_type(span)
+                .filter(|ty| !matches!(ty, ResolvedType::Unsupported))
+                .map(display_resolved_type)
+        };
+        let arguments = (0..parameter_names.len())
+            .map(|parameter| {
+                let argument = bound.param_to_arg.get(parameter).copied().flatten()?;
+                checked(args[argument].value.span())
+            })
+            .collect::<Vec<_>>();
+        let member = member.at_call(&arguments, checked(span));
         let symbol = self.add_reference_symbol(
             member_span,
-            byte_signature(receiver, &member),
+            member.signature(),
             Some(member.documentation.to_string()),
             SymbolKind::Plain,
         );
-        self.symbols[symbol].parameter_names = member
-            .parameters
-            .iter()
-            .map(|parameter| parameter.name.to_string())
-            .collect();
+        self.symbols[symbol].parameter_names = parameter_names;
         self.record_call_signature(span, args, symbol);
     }
 
@@ -4637,8 +4894,8 @@ impl<'a> SnapshotBuilder<'a> {
                     .collect::<HashMap<_, _>>()
             })
             .unwrap_or_default();
-        let signature = interface_requirement_signature(requirement, &bindings);
-        let documentation = interface_requirement_documentation(requirement);
+        let signature = interface_requirement_signature(requirement, &bindings, &self.presentation);
+        let documentation = interface_requirement_documentation(requirement, &self.presentation);
         let parameter_names = requirement
             .signature
             .parameters
@@ -4656,6 +4913,10 @@ impl<'a> SnapshotBuilder<'a> {
                     SymbolKind::Plain,
                 );
                 self.symbols[symbol].parameter_names = parameter_names;
+                self.symbols[symbol].safety = self
+                    .presentation
+                    .safety(*declaration)
+                    .map(ToString::to_string);
                 symbol
             });
         self.semantic_hovers.push(SemanticHover::new(
@@ -4668,6 +4929,87 @@ impl<'a> SnapshotBuilder<'a> {
             .expect("recorded contract call")
             .signature = Some(signature);
         true
+    }
+
+    /// Records an access of the field `name` of a foreign struct or union.
+    fn record_foreign_field(&mut self, receiver: &ResolvedType, name: &str, span: Span) -> bool {
+        let aggregates = Arc::clone(&self.foreign_aggregates);
+        let Some((owner, facts)) = aggregates.of(receiver) else {
+            return false;
+        };
+        let Some((_, field)) = facts.field(name) else {
+            return false;
+        };
+        self.record_member_occurrence(owner, name, MemberKind::Property, span, false);
+        match self.resolve_property(owner, name) {
+            Some(symbol) => self.record_reference(span, symbol),
+            None => {
+                self.add_reference_symbol(
+                    span,
+                    foreign_declarations::field_signature(&field.ty, name),
+                    Some(foreign_declarations::field_documentation(
+                        owner, facts.kind, &field.ty,
+                    )),
+                    SymbolKind::Variable,
+                );
+            }
+        }
+        true
+    }
+
+    /// Records `new Name(...)` of a foreign struct or union, whose arguments
+    /// name its fields.
+    fn record_foreign_construction(
+        &mut self,
+        name: &str,
+        span: Span,
+        args: &[doriac::ast::Argument],
+    ) -> Option<usize> {
+        let construction = self.foreign_aggregates.construction(name)?;
+        let symbol = self.add_metadata_symbol(construction.signature, None, SymbolKind::Plain);
+        self.symbols[symbol].parameter_symbols = construction
+            .parameter_names
+            .iter()
+            .map(|field| {
+                self.class_property_symbols
+                    .get(&(name.to_string(), field.clone()))
+                    .copied()
+            })
+            .collect();
+        for field in args.iter().filter_map(|argument| argument.name.as_ref()) {
+            if construction.parameter_names.contains(&field.text) {
+                self.record_member_occurrence(
+                    name,
+                    &field.text,
+                    MemberKind::Property,
+                    field.span,
+                    false,
+                );
+            }
+        }
+        self.symbols[symbol].parameter_names = construction.parameter_names;
+        self.record_call_signature(span, args, symbol);
+        Some(symbol)
+    }
+
+    /// The symbol of the free function `name`, declared in this file or in
+    /// another file of the graph.
+    fn function_symbol(&mut self, name: &str) -> Option<usize> {
+        let presentation = Arc::clone(&self.presentation);
+        let function = presentation.function(name)?;
+        if let Some(symbol) = self.callable_declarations.get(&function.declaration) {
+            return Some(*symbol);
+        }
+        let symbol = self.add_metadata_symbol(function.signature.clone(), None, SymbolKind::Plain);
+        self.callable_declarations
+            .insert(function.declaration, symbol);
+        self.symbols[symbol]
+            .parameter_names
+            .clone_from(&function.parameter_names);
+        self.symbols[symbol].safety = presentation
+            .safety(function.declaration)
+            .map(ToString::to_string);
+        Some(symbol)
     }
 
     fn record_class_call(
@@ -4720,7 +5062,7 @@ impl<'a> SnapshotBuilder<'a> {
             member,
             &bindings,
             info.property_backing_fields.get(&member.declaration),
-            &self.parameter_presentation,
+            &self.presentation,
         );
         if let Some(origin) = info.composition.origin(member.declaration) {
             append_documentation(
@@ -4747,6 +5089,9 @@ impl<'a> SnapshotBuilder<'a> {
                 symbol
             });
         let mut documentation = self.symbols[symbol].documentation.clone();
+        let safety = self.presentation.safety(member.declaration);
+        append_safety(&mut documentation, safety);
+        self.symbols[symbol].safety = safety.map(ToString::to_string);
         if let Some(extra) = completion.documentation {
             if !documentation
                 .as_ref()
@@ -4817,7 +5162,7 @@ impl<'a> SnapshotBuilder<'a> {
             member,
             &HashMap::new(),
             info.property_backing_fields.get(&member.declaration),
-            &self.parameter_presentation,
+            &self.presentation,
         );
         self.record_member_occurrence(&member.declaring_class.name, name, kind, member_span, false);
         if let Some(occurrence) = self
@@ -5161,6 +5506,9 @@ impl<'a> SnapshotBuilder<'a> {
                 self.visit_block(&foreach.body, current_class, parent_class);
             }
             Stmt::Block(block) => self.visit_block(block, current_class, parent_class),
+            Stmt::Unsafe(statement) => {
+                self.visit_block(&statement.block, current_class, parent_class)
+            }
             Stmt::Increment(increment) => {
                 self.visit_expr(&increment.target, current_class, parent_class)
             }
@@ -5403,7 +5751,7 @@ impl<'a> SnapshotBuilder<'a> {
         self.declare_local_binding_with_documentation(
             &parameter.name,
             selection_span,
-            parameter_signature(parameter, &self.parameter_presentation),
+            parameter_signature(parameter, &self.presentation),
             visibility_start,
             documentation,
         )
@@ -5560,13 +5908,13 @@ impl<'a> SnapshotBuilder<'a> {
                     }
                     return;
                 }
-                let byte_method = self.semantic_info.and_then(|info| {
+                let intrinsic = self.semantic_info.and_then(|info| {
                     let receiver = collection_receiver_type(info.expression_type(object.span())?);
-                    let member = byte_intrinsics::member(receiver, method)?;
-                    (member.kind == ByteMemberKind::Method).then(|| (receiver.clone(), member))
+                    intrinsic_members::instance_member(receiver, method, &self.foreign_aggregates)
+                        .filter(|member| member.kind == IntrinsicMemberKind::Method)
                 });
-                if let (Some(method_span), Some((receiver, member))) = (method_span, byte_method) {
-                    self.record_byte_call(method_span, *span, args, &receiver, member);
+                if let Some(member) = intrinsic {
+                    self.record_intrinsic_call(*member_span, *span, args, member);
                     return;
                 }
                 let builtin_hover = self.semantic_info.and_then(|info| {
@@ -5657,11 +6005,11 @@ impl<'a> SnapshotBuilder<'a> {
                 for argument in args {
                     self.visit_expr(&argument.value, current_class, parent_class);
                 }
-                let resolved = matches!(
-                    self.semantic_info.and_then(|info| info.call_target(*span)),
-                    Some(CallableTarget::Function { name: resolved }) if resolved == name
-                );
-                if !resolved && self.has_diagnostic("E0309", *span) {
+                let resolved = match self.semantic_info.and_then(|info| info.call_target(*span)) {
+                    Some(CallableTarget::Function { name }) => Some(name.as_str()),
+                    _ => None,
+                };
+                if resolved.is_none() && self.has_diagnostic("E0309", *span) {
                     if let Some(name_span) = find_identifier_span(self.tokens, *span, name) {
                         self.record_missing_callable(
                             name,
@@ -5672,12 +6020,15 @@ impl<'a> SnapshotBuilder<'a> {
                         );
                     }
                 }
-                if resolved {
-                    let Some(symbol) = self.functions.get(name).copied() else {
-                        return;
-                    };
-                    if let Some(name_span) = find_identifier_span(self.tokens, *span, name) {
-                        self.record_reference(name_span, symbol);
+                let Some(resolved) = resolved else {
+                    return;
+                };
+                if let Some(symbol) = self.function_symbol(resolved) {
+                    // The workspace index owns a name another file declares.
+                    if self.functions.values().any(|declared| *declared == symbol) {
+                        if let Some(name_span) = find_identifier_span(self.tokens, *span, name) {
+                            self.record_reference(name_span, symbol);
+                        }
                     }
                     self.record_call_signature(*span, args, symbol);
                 }
@@ -5717,25 +6068,13 @@ impl<'a> SnapshotBuilder<'a> {
                 ) {
                     return;
                 }
-                if matches!(qualifier, StaticQualifier::Class(class) if class == "String") {
-                    if let Some(member) = string_surface::companion(method) {
-                        self.add_reference_symbol(
-                            *member_span,
-                            member.signature(),
-                            Some(member.documentation.to_string()),
-                            SymbolKind::Plain,
-                        );
-                        return;
-                    }
-                }
                 if let StaticQualifier::Class(name) = qualifier {
-                    if let Some(receiver) = byte_intrinsics::type_from_source_name(name) {
-                        if let Some(member) = byte_intrinsics::member(&receiver, method)
-                            .filter(|member| member.kind == ByteMemberKind::StaticMethod)
-                        {
-                            self.record_byte_call(*member_span, *span, args, &receiver, member);
-                            return;
-                        }
+                    let name = self.canonical_type_name(name, *qualifier_span);
+                    if let Some(member) = intrinsic_members::static_member(name, method)
+                        .filter(|member| member.kind == IntrinsicMemberKind::StaticMethod)
+                    {
+                        self.record_intrinsic_call(*member_span, *span, args, member);
+                        return;
                     }
                 }
                 let target = self.semantic_info.and_then(|info| info.call_target(*span));
@@ -5813,7 +6152,14 @@ impl<'a> SnapshotBuilder<'a> {
                         self.record_call_signature(*span, args, symbol);
                         Some(symbol)
                     }
-                    None => self.record_class_call(*span, None, args),
+                    None => self.record_class_call(*span, None, args).or_else(|| {
+                        let name = name_span
+                            .map_or(class_type.name.as_str(), |name_span| {
+                                self.canonical_type_name(&class_type.name, name_span)
+                            })
+                            .to_string();
+                        self.record_foreign_construction(&name, *span, args)
+                    }),
                 };
                 if let (Some(name_span), Some(constructor)) = (name_span, constructor) {
                     self.constructor_references.push((name_span, constructor));
@@ -5950,8 +6296,21 @@ impl<'a> SnapshotBuilder<'a> {
                         return;
                     }
                 }
+                if let Some(receiver) = receiver {
+                    if self.record_foreign_field(receiver, property, *member_span) {
+                        return;
+                    }
+                }
                 if let (Some(receiver), Some(property_span)) = (receiver, property_span) {
-                    if let Some(documentation) = collection_property(receiver, property) {
+                    let documentation = intrinsic_members::instance_member(
+                        collection_receiver_type(receiver),
+                        property,
+                        &self.foreign_aggregates,
+                    )
+                    .filter(|member| member.kind == IntrinsicMemberKind::Property)
+                    .map(|member| member.documentation)
+                    .or_else(|| collection_property(receiver, property));
+                    if let Some(documentation) = documentation {
                         let return_type = self
                             .semantic_info
                             .and_then(|info| info.expression_type(*span))
@@ -6013,6 +6372,32 @@ impl<'a> SnapshotBuilder<'a> {
                         StaticQualifier::InvalidStatic => None,
                     };
                     if let Some(owner) = owner {
+                        let canonical = self.canonical_type_name(owner, *qualifier_span);
+                        let constant = self
+                            .foreign_aggregates
+                            .constant(canonical, member)
+                            .map(|(signature, documentation)| {
+                                (signature, documentation, SymbolKind::Plain)
+                            })
+                            .or_else(|| {
+                                let member = intrinsic_members::static_member(canonical, member)?;
+                                (member.kind == IntrinsicMemberKind::StaticProperty).then(|| {
+                                    (
+                                        member.signature(),
+                                        member.documentation.to_string(),
+                                        SymbolKind::Variable,
+                                    )
+                                })
+                            });
+                        if let Some((signature, documentation, kind)) = constant {
+                            self.add_reference_symbol(
+                                *member_span,
+                                signature,
+                                Some(documentation),
+                                kind,
+                            );
+                            return;
+                        }
                         let static_property = self.resolve_static_property(owner, member);
                         let kind = if static_property.is_some() {
                             MemberKind::Property
@@ -6028,9 +6413,10 @@ impl<'a> SnapshotBuilder<'a> {
                     }
                 }
             }
-            Expr::IsType { expr, .. } | Expr::Grouped { expr, .. } | Expr::Unary { expr, .. } => {
-                self.visit_expr(expr, current_class, parent_class)
-            }
+            Expr::IsType { expr, .. }
+            | Expr::Grouped { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::Unsafe { expr, .. } => self.visit_expr(expr, current_class, parent_class),
             Expr::Binary { left, right, .. }
             | Expr::Range {
                 start: left,
@@ -6512,17 +6898,8 @@ impl<'a> SnapshotBuilder<'a> {
             return false;
         };
         let enum_name = self
-            .semantic_info
-            .and_then(|info| {
-                info.global_symbols.references.iter().find(|reference| {
-                    reference.source_span == qualifier_span
-                        && class_like_reference_role(reference.role)
-                })
-            })
-            .map_or_else(
-                || enum_name.clone(),
-                |reference| reference.symbol_id.qualified_name.clone(),
-            );
+            .canonical_type_name(enum_name, qualifier_span)
+            .to_string();
         let Some(enum_symbol) = self.enums.get(&enum_name).copied() else {
             return false;
         };
@@ -6574,11 +6951,14 @@ impl<'a> SnapshotBuilder<'a> {
         current_class: Option<&str>,
     ) {
         if let StaticQualifier::Class(name) = qualifier {
-            if let Some(receiver) = byte_intrinsics::type_from_source_name(name) {
+            let name = self.canonical_type_name(name, qualifier_span).to_string();
+            if self.foreign_aggregates.get(&name).is_some()
+                || intrinsic_members::is_companion(&name)
+            {
                 self.static_receivers.push(StaticReceiver {
                     span: member_span,
                     receiver_span: qualifier_span,
-                    receiver: StaticReceiverKind::Byte(receiver),
+                    receiver: StaticReceiverKind::Companion(name),
                     current_class: None,
                 });
                 return;
@@ -6721,6 +7101,24 @@ impl<'a> SnapshotBuilder<'a> {
     }
 }
 
+/// The compiler's binding of a call's arguments onto `parameter_names`.
+fn bind_arguments(
+    parameter_names: &[String],
+    args: &[doriac::ast::Argument],
+) -> doriac::arg_binding::BoundArguments {
+    doriac::arg_binding::bind_arguments(
+        &parameter_names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        &vec![false; parameter_names.len()],
+        &args
+            .iter()
+            .map(|argument| argument.name.as_ref().map(|name| name.text.as_str()))
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn unique_parameter_name(preferred: String, used: &mut HashSet<String>) -> String {
     if used.insert(preferred.clone()) {
         return preferred;
@@ -6758,6 +7156,7 @@ fn interface_member_completions(
     receiver: &ResolvedType,
     receiver_span: Span,
     writable: bool,
+    presentation: &CallablePresentation,
 ) -> Option<Vec<SemanticCompletion>> {
     let (requirements, has_error_message) = match receiver {
         ResolvedType::TypeParameter(_) => {
@@ -6789,8 +7188,11 @@ fn interface_member_completions(
             } else {
                 2
             },
-            detail: interface_requirement_signature(requirement, &HashMap::new()),
-            documentation: Some(interface_requirement_documentation(requirement)),
+            detail: interface_requirement_signature(requirement, &HashMap::new(), presentation),
+            documentation: Some(interface_requirement_documentation(
+                requirement,
+                presentation,
+            )),
         })
         .collect::<Vec<_>>();
     if has_error_message {
@@ -6832,6 +7234,7 @@ fn interface_has_message(fact: &InterfaceSpecializationFacts) -> bool {
 fn interface_requirement_signature(
     requirement: &RequirementFacts,
     bindings: &HashMap<String, ResolvedType>,
+    presentation: &CallablePresentation,
 ) -> String {
     if let Some(kind) = requirement.accessor {
         return property_hooks::accessor_signature(
@@ -6844,11 +7247,20 @@ fn interface_requirement_signature(
         );
     }
     format!(
-        "{}{}",
+        "{}{}{}",
         match requirement.receiver_mode {
             ReceiverMode::Readonly => "",
             ReceiverMode::Writable => "writable ",
             ReceiverMode::Consuming => "consuming ",
+        },
+        if requirement
+            .origins
+            .iter()
+            .any(|origin| presentation.is_unsafe(origin.declaration))
+        {
+            "unsafe "
+        } else {
+            ""
         },
         semantic_callable_signature(
             &requirement.name,
@@ -6856,61 +7268,9 @@ fn interface_requirement_signature(
             &requirement.signature,
             &requirement.checked_effects,
             bindings,
-            &ParameterPresentation::default(),
+            presentation,
         )
     )
-}
-
-/// How the compiler says each authored parameter reads, keyed by the
-/// parameter's declaration span: its default as written, and for a
-/// constructor its role. Signatures render parameters from this so that a
-/// declaration in an unopened file reads the same as one in the open file.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ParameterPresentation {
-    defaults: HashMap<Span, String>,
-    roles: HashMap<Span, ConstructorParameterSemanticRole>,
-}
-
-impl ParameterPresentation {
-    fn from_semantic_info(info: &SemanticInfo) -> Self {
-        let defaults = info
-            .callable_signatures
-            .values()
-            .flat_map(|signature| &signature.parameters)
-            .chain(
-                info.class_member_surfaces
-                    .iter()
-                    .flat_map(|surface| &surface.members)
-                    .filter_map(|member| member.signature.as_ref())
-                    .flat_map(|signature| &signature.parameters),
-            )
-            .filter_map(|parameter| Some((parameter.declaration?, parameter.default.clone()?)))
-            .collect();
-        let roles = info
-            .constructor_parameters
-            .iter()
-            .map(|(span, parameter)| (*span, parameter.role.clone()))
-            .collect();
-        Self { defaults, roles }
-    }
-
-    fn default_of(&self, declaration: Span) -> Option<&str> {
-        self.defaults.get(&declaration).map(String::as_str)
-    }
-
-    /// The constructor role keyword a parameter is declared with, if any.
-    fn role_keyword(&self, declaration: Span) -> Option<&'static str> {
-        match self.roles.get(&declaration)? {
-            ConstructorParameterSemanticRole::Promoted {
-                access: MemberAccess::Internal,
-            } => Some("internal"),
-            ConstructorParameterSemanticRole::Promoted {
-                access: MemberAccess::External,
-            } => None,
-            ConstructorParameterSemanticRole::InheritedPropertyOverride { .. } => Some("override"),
-            ConstructorParameterSemanticRole::ConstructorOnly => Some("parameter"),
-        }
-    }
 }
 
 fn semantic_callable_signature(
@@ -6919,7 +7279,7 @@ fn semantic_callable_signature(
     signature: &CallableSignatureSemanticInfo,
     checked_effects: &[ResolvedType],
     bindings: &HashMap<String, ResolvedType>,
-    presentation: &ParameterPresentation,
+    presentation: &CallablePresentation,
 ) -> String {
     let display = |ty: &ResolvedType| {
         display_resolved_type(&doriac::types::substitute_resolved_type(ty, bindings))
@@ -6990,7 +7350,7 @@ fn class_surface_member_completion(
     member: &ClassMemberSurfaceEntry,
     bindings: &HashMap<String, ResolvedType>,
     backing_field: Option<&doriac::property_hooks::PropertyBackingField>,
-    presentation: &ParameterPresentation,
+    presentation: &CallablePresentation,
 ) -> SemanticCompletion {
     let mut modifiers = Vec::new();
     if member.access == MemberAccess::Internal {
@@ -7013,6 +7373,9 @@ fn class_surface_member_completion(
         modifiers.push("consuming");
     } else if member.writable {
         modifiers.push("writable");
+    }
+    if presentation.is_unsafe(member.declaration) {
+        modifiers.push("unsafe");
     }
     let prefix = if modifiers.is_empty() {
         String::new()
@@ -7138,12 +7501,22 @@ fn callable_details_documentation(
     documentation
 }
 
-fn interface_requirement_documentation(requirement: &RequirementFacts) -> String {
+fn interface_requirement_documentation(
+    requirement: &RequirementFacts,
+    presentation: &CallablePresentation,
+) -> String {
     let mut documentation = "Declared requirement. Erased calls use this contract, not implementation-only defaults. Checked dispatch preserves automatic I/O and TestAssertion transport without adding authored throws.".to_string();
     documentation.push_str(&callable_return_documentation(
         &requirement.signature,
         requirement.return_borrow,
     ));
+    for origin in &requirement.origins {
+        if let Some(safety) = presentation.safety(origin.declaration) {
+            documentation.push_str("\n\n");
+            documentation.push_str(&source_documentation::safety_section(safety));
+            break;
+        }
+    }
     documentation
 }
 
@@ -7154,7 +7527,7 @@ pub(crate) const INLINE_COPY_DOCUMENTATION: &str = "**Representation:** Inline C
 const NON_OWNING_INLINE_DOCUMENTATION: &str =
     "This value carries no heap ownership; copying it allocates nothing.";
 
-pub(crate) const STANDARD_STREAM_DOCUMENTATION: &str = "**Ownership:** Process-Owned Standard Device\n\nStandardStreams exposes readonly static input, output, and error properties returning StandardInput, StandardOutput, and StandardError. These non-owning, nonclosable inline Copy views share the intrinsic device owner, redirection, injection, and access/mode coordination. Access and copying allocate no native handle, control block, buffer, or heap object. Copies grant no independent exclusive access; mode changes require exclusive control and a restoring guard.\n\n**Interface Borrowing:** Copy-to-interface conversion creates an independent owning erased snapshot. A returned borrow stored beyond the call statement requires a named interface owner. The original Copy binding remains independently usable and assignable. Nullable erasure follows the same compiler-owned lifetime rules.\n\n**Terminal:** Each view has readonly `isInteractive: bool`, true when that standard stream is attached to a terminal. It never throws and answers while a pending transfer holds the device.";
+pub(crate) const STANDARD_STREAM_DOCUMENTATION: &str = "**Ownership:** Process-Owned Standard Device\n\nStandardStreams exposes readonly static input, output, and error properties returning StandardInput, StandardOutput, and StandardError. These non-owning, nonclosable inline Copy views share the intrinsic device owner, redirection, injection, and access/mode coordination. Access and copying allocate no native handle, control block, buffer, or heap object. Copies grant no independent exclusive access; mode changes require exclusive control and a restoring guard.\n\n**Interface Borrowing:** Copy-to-interface conversion creates an independent owning erased snapshot. A returned borrow stored beyond the call statement requires a named interface owner. The original Copy binding remains independently usable and assignable. Nullable erasure follows the same compiler-owned lifetime rules.\n\n**Terminal:** Each view has readonly `isInteractive: bool`, true when that standard stream is attached to a terminal. It never throws and answers while a pending transfer holds the device.\n\n**Missing Stream:** A stream the process started without, as a Windows GUI program starts without a console, is the null device. Writing to it discards the bytes, reading reports end of input, and `isInteractive` is `false`.";
 
 const CANCELLATION_TOKEN_DOCUMENTATION: &str = "**Ownership:** Shared Cancellation State\n\nEach independently owned token copy retains one shared state claim and releases it during ordinary cleanup. Borrowed arguments acquire no ownership claim. Token creation and copying allocate no second state or native signal. Tokens may outlive their source. Copying or dropping a token, and destroying its CancellationSource, do not request cancellation.\n\n**Equality:** `==` compares shared cancellation-state identity; `!=` is its inverse. Tokens and copies from the same source compare equal; distinct live states differ. Cancellation and source destruction do not change identity while tokens survive. Ordinary nullable equality applies. Borrowed comparison acquires no ownership claim and performs no signal or clock work. This grants no ordering, hashing, integer conversion, or address API.";
 
@@ -7164,9 +7537,9 @@ pub(crate) const DEADLINE_DOCUMENTATION: &str = "**Expiry:** Preserves the exact
 
 pub(crate) const REGISTRATION_KEY_DOCUMENTATION: &str = "**Ownership:** Non-owning, type-preserving registration key. Copying a key does not copy or borrow the registered stream; the readiness set owns that stream. Its type argument remains part of its identity. Unregistering returns the original stream type.";
 
-pub(crate) const READ_TRANSFER_KEY_DOCUMENTATION: &str = "**Identity:** Opaque, non-owning identifier for a read transfer, not a registered stream. Distinct from WriteTransferKey, RegistrationKey<T>, and integers; no integer conversions or public constructor. Copying it does not copy, borrow, or own a stream or buffer. Retrieved by TransferPlan's getReadKey(int $position), using zero-based positions across the entire mixed plan; an invalid or wrong-direction position throws IoError. Operation identity remains stable through consuming appends. The approved TransferGroup contract also exposes it through readonly observedReadKey: ?ReadTransferKey, without retaining group, storage, or source loans. Tooling validation and pinned-compiler integration remain pending.";
+pub(crate) const READ_TRANSFER_KEY_DOCUMENTATION: &str = "**Identity:** Opaque, non-owning identifier for a read transfer, not a registered stream. Distinct from WriteTransferKey, RegistrationKey<T>, and integers; no integer conversions or public constructor. Copying it does not copy, borrow, or own a stream or buffer. Retrieved by TransferPlan's getReadKey(int $position), using zero-based positions across the entire mixed plan; an invalid or wrong-direction position throws IoError. Operation identity remains stable through consuming appends. TransferGroup also exposes it through readonly observedReadKey: ?ReadTransferKey, without retaining group, storage, or source loans.";
 
-pub(crate) const WRITE_TRANSFER_KEY_DOCUMENTATION: &str = "**Identity:** Opaque, non-owning identifier for a write transfer, not a registered stream. Distinct from ReadTransferKey, RegistrationKey<T>, and integers; no integer conversions or public constructor. Copying it does not copy, borrow, or own a stream or buffer. Retrieved by TransferPlan's getWriteKey(int $position), using zero-based positions across the entire mixed plan; an invalid or wrong-direction position throws IoError. Operation identity remains stable through consuming appends. The approved TransferGroup contract also exposes it through readonly observedWriteKey: ?WriteTransferKey, without retaining group, storage, or source loans. Tooling validation and pinned-compiler integration remain pending.";
+pub(crate) const WRITE_TRANSFER_KEY_DOCUMENTATION: &str = "**Identity:** Opaque, non-owning identifier for a write transfer, not a registered stream. Distinct from ReadTransferKey, RegistrationKey<T>, and integers; no integer conversions or public constructor. Copying it does not copy, borrow, or own a stream or buffer. Retrieved by TransferPlan's getWriteKey(int $position), using zero-based positions across the entire mixed plan; an invalid or wrong-direction position throws IoError. Operation identity remains stable through consuming appends. TransferGroup also exposes it through readonly observedWriteKey: ?WriteTransferKey, without retaining group, storage, or source loans.";
 
 pub(crate) const WATCH_KEY_DOCUMENTATION: &str = "**Identity:** Opaque, non-owning identifier for one watch in a transfer plan, not the watched source. Distinct from ReadTransferKey, WriteTransferKey, RegistrationKey<T>, and integers; no integer conversions or public constructor. Copying it does not borrow the source or start a watch. Retrieved by TransferPlan's getWatchKey(int $position), using zero-based positions across the entire mixed plan; a position that is not a watch throws IoError. Carried by TransferCompletion::Ready and exposed through TransferGroup's readonly observedWatchKey: ?WatchKey. A watch reports once; resubmitWatch(WatchKey $key) arms it again after its Ready has been fetched.";
 
@@ -7182,9 +7555,9 @@ pub(crate) const TERMINAL_STYLE_DOCUMENTATION: &str = "**Style:** How one Consol
 
 pub(crate) const TRANSFER_KEY_LOOKUP_FAILURE_DOCUMENTATION: &str = "**Lookup Failure:** Negative, out-of-range, or wrong-direction positions throw `Doria\\Std\\Io\\IoError` with `operation = IoOperation::Access`, `target = IoTarget::TransferPlan`, and `reason = IoErrorReason::InvalidInput`. The TransferPlan target has no payload. `systemCode` and `transferredByteCount` are `null`.";
 
-pub(crate) const TRANSFER_GROUP_CONTROL_DOCUMENTATION: &str = "**Approved Group Lifetime Controls:** ReadinessSet::begin accepts optional named deadline: ?Doria\\Std\\Time\\Deadline and cancellation: ?Doria\\Std\\Concurrency\\CancellationToken parameters, both defaulting to null. Null omits that lifetime control; there is no TransferControl type. Controls persist for the group, distinct from getNextCompletion's wait-only budget. The group retains shared cancellation-token state, not a CancellationSource loan. Cancellation or group-deadline expiry drains outstanding transfers before storage release. Tooling validation and pinned-compiler integration remain pending.";
+pub(crate) const TRANSFER_GROUP_CONTROL_DOCUMENTATION: &str = "**Group Lifetime Controls:** ReadinessSet::begin accepts optional named deadline: ?Doria\\Std\\Time\\Deadline and cancellation: ?Doria\\Std\\Concurrency\\CancellationToken parameters, both defaulting to null. Null omits that lifetime control; there is no TransferControl type. Controls persist for the group, distinct from getNextCompletion's wait-only budget. The group retains shared cancellation-token state, not a CancellationSource loan. Cancellation or group-deadline expiry drains outstanding transfers before storage release.";
 
-const FILE_POSITION_DOCUMENTATION: &str = "**Approved File Position Contract:** ReadableFile, WritableFile, and DuplexFile implement Doria\\Std\\Io\\SeekableStream. Writable seek(int $offset, SeekOrigin $origin): int returns the new position with checked IoError; origin is required and has Start, Current, and End cases. Owned files expose readonly getPosition(): int throws IoError and getLength(): int throws IoError methods, not position/length properties. Fresh inspection can block and remains forbidden in property hooks, including through helpers, under the unchanged nonblocking hook rule. Seek failures use IoOperation::Seek, appended after Access without changing earlier tags; inspection failures use Access. Both retain the opening-path IoTarget::File, null transferredByteCount, and an optional systemCode. Append writes still write at the then-current EOF despite seeking. Tooling validation and pinned-compiler integration remain pending.";
+const FILE_POSITION_DOCUMENTATION: &str = "**File Position Contract:** ReadableFile, WritableFile, and DuplexFile implement Doria\\Std\\Io\\SeekableStream. Writable seek(int $offset, SeekOrigin $origin): int returns the new position with checked IoError; origin is required and has Start, Current, and End cases. Owned files expose readonly getPosition(): int throws IoError and getLength(): int throws IoError methods, not position/length properties. Fresh inspection can block and remains forbidden in property hooks, including through helpers, under the unchanged nonblocking hook rule. Seek failures use IoOperation::Seek, appended after Access without changing earlier tags; inspection failures use Access. Both retain the opening-path IoTarget::File, null transferredByteCount, and an optional systemCode. Append writes still write at the then-current EOF despite seeking.";
 
 pub(crate) fn file_position_documentation(name: &str) -> Option<&'static str> {
     matches!(
@@ -7197,7 +7570,7 @@ pub(crate) fn file_position_documentation(name: &str) -> Option<&'static str> {
     .then_some(FILE_POSITION_DOCUMENTATION)
 }
 
-const WRITABLE_FILE_DOCUMENTATION: &str = "**Approved File Synchronization Contract:** WritableFile and DuplexFile expose writable synchronizeData(): void throws IoError and synchronizeMetadata(): void throws IoError. Data synchronization synchronizes file data; metadata synchronization synchronizes full data plus metadata. ReadableFile exposes neither method. No synchronization interface or abbreviated alias is introduced. Failures use distinct IoOperation::SynchronizeData and SynchronizeMetadata cases appended after Seek, preserving earlier identities, with the original opening-path IoTarget::File, optional systemCode, and null transferredByteCount. Tooling validation and pinned-compiler integration remain pending.\n\n**Approved File Resize Contract:** WritableFile and DuplexFile expose writable setLength(int $length): void throws IoError, not a truncate alias or interface expansion. The required byte length is nonnegative. Shrinking discards the tail; supported growth exposes zero-readable extension. Resizing leaves the cursor unchanged and does not consume the owner. ReadableFile has no setLength method. Filesystem/platform failures use IoOperation::Resize appended after SynchronizeMetadata, preserving earlier tags, with the opening-path IoTarget::File, optional systemCode, and null transferredByteCount. Tooling validation and pinned-compiler integration remain pending.";
+const WRITABLE_FILE_DOCUMENTATION: &str = "**File Synchronization Contract:** WritableFile and DuplexFile expose writable synchronizeData(): void throws IoError and synchronizeMetadata(): void throws IoError. Data synchronization synchronizes file data; metadata synchronization synchronizes full data plus metadata. ReadableFile exposes neither method. No synchronization interface or abbreviated alias is introduced. Failures use distinct IoOperation::SynchronizeData and SynchronizeMetadata cases appended after Seek, preserving earlier identities, with the original opening-path IoTarget::File, optional systemCode, and null transferredByteCount.\n\n**File Resize Contract:** WritableFile and DuplexFile expose writable setLength(int $length): void throws IoError, not a truncate alias or interface expansion. The required byte length is nonnegative. Shrinking discards the tail; supported growth exposes zero-readable extension. Resizing leaves the cursor unchanged and does not consume the owner. ReadableFile has no setLength method. Filesystem/platform failures use IoOperation::Resize appended after SynchronizeMetadata, preserving earlier tags, with the opening-path IoTarget::File, optional systemCode, and null transferredByteCount.";
 
 pub(crate) fn writable_file_documentation(name: &str) -> Option<&'static str> {
     matches!(
@@ -7207,7 +7580,7 @@ pub(crate) fn writable_file_documentation(name: &str) -> Option<&'static str> {
     .then_some(WRITABLE_FILE_DOCUMENTATION)
 }
 
-pub(crate) const TRANSFER_GROUP_RESUBMISSION_FAILURE_DOCUMENTATION: &str = "**Approved Resubmission Contract:** Invalid keys or ranges and active or unobserved operations passed to resubmitRead/resubmitWrite throw existing `Doria\\Std\\Io\\IoError` with `operation = IoOperation::Configure`, `target = IoTarget::TransferGroup`, and `reason = IoErrorReason::InvalidInput`. The TransferGroup target has no payload; `systemCode` and `transferredByteCount` are `null`. Failed validation submits no work and consumes no stored transfer Error. Valid reuse preserves the original directional key and retained buffer. Actual transfer failures propagate unchanged through getNextCompletion. Tooling validation and pinned-compiler integration remain pending.";
+pub(crate) const TRANSFER_GROUP_RESUBMISSION_FAILURE_DOCUMENTATION: &str = "**Resubmission Contract:** Invalid keys or ranges and active or unobserved operations passed to resubmitRead/resubmitWrite throw existing `Doria\\Std\\Io\\IoError` with `operation = IoOperation::Configure`, `target = IoTarget::TransferGroup`, and `reason = IoErrorReason::InvalidInput`. The TransferGroup target has no payload; `systemCode` and `transferredByteCount` are `null`. Failed validation submits no work and consumes no stored transfer Error. Valid reuse preserves the original directional key and retained buffer. Actual transfer failures propagate unchanged through getNextCompletion.";
 
 pub(crate) fn inline_value_documentation(ty: doriac::inline_value::InlineValueKind) -> String {
     let mut documentation = INLINE_COPY_DOCUMENTATION.to_string();
@@ -7271,7 +7644,7 @@ pub(crate) fn transfer_result_documentation(name: &str) -> Option<&'static str> 
             "Identifies a retired read or write with its matching typed transfer key and nullable outcome, or with Ready a watch whose source has something the program can take without waiting. Ready carries only its WatchKey; the program asks the source, then calls resubmitWatch to watch again. A null outcome means no transfer outcome on that completed operation, not absence of a completion. Zero-byte success, WouldBlock, EndOfStream, and a read's TimedOut remain actual applicable outcomes. Construction and copying do not retire work, release loans, or grant buffer access.",
         ),
         doriac::compiler_known_stream::TRANSFER_WAIT_RESULT => Some(
-            "Completed carries a TransferCompletion, distinct from the wait observations TimedOut and Exhausted. Neither observation permanently stops the group or prevents later resubmission. Transfer failures throw the original owned checked Error rather than returning an error case. If wait infrastructure fails alongside a preserved transfer completion or owned transfer error, the infrastructure error is reported first. The original completion or owned error remains available for a subsequent fetch; it is not discarded, relabeled, or reconstructed. The approved reusable owner is Doria\\Std\\Io\\TransferGroup, with readonly observedReadKey: ?ReadTransferKey and readonly observedWriteKey: ?WriteTransferKey. Only the fetched operation's direction is present; both are null before the first fetch and after timeout or exhaustion. The observed key preserves the consumed plan's original opaque stamp and mixed-plan operation position, published before an original owned checked Error propagates and preserved across resubmission. Key copies retain no group, storage, or source loans or resources. Observed keys do not replace successful completion payload keys. A retired read's known completed prefix may be available through getReadRegion before fetching; observed keys are published only by fetching. Fetching and cleanup do not repeat retired adapter callbacks. An original queued IoError remains owned until fetched or group destruction. Group setup through begin consumes the plan on success and failure. Its own plan-validation and native-setup IoError use IoOperation::Configure / IoTarget::TransferGroup, preserving reason and system-code details. An adapter's original owned checked Error propagates unchanged, not relabeled or reconstructed. Failed setup releases plan loans, leaves no active group, and submits no work. Construction and copying do not retire work, release loans, or grant buffer access. The compiler declares writable getNextCompletion(Wait $wait): TransferWaitResult, with ambient IoError transport. Tooling validation and pinned-compiler integration remain pending.",
+            "Completed carries a TransferCompletion, distinct from the wait observations TimedOut and Exhausted. Neither observation permanently stops the group or prevents later resubmission. Transfer failures throw the original owned checked Error rather than returning an error case. If wait infrastructure fails alongside a preserved transfer completion or owned transfer error, the infrastructure error is reported first. The original completion or owned error remains available for a subsequent fetch; it is not discarded, relabeled, or reconstructed. Its reusable owner is Doria\\Std\\Io\\TransferGroup, with readonly observedReadKey: ?ReadTransferKey and readonly observedWriteKey: ?WriteTransferKey. Only the fetched operation's direction is present; both are null before the first fetch and after timeout or exhaustion. The observed key preserves the consumed plan's original opaque stamp and mixed-plan operation position, published before an original owned checked Error propagates and preserved across resubmission. Key copies retain no group, storage, or source loans or resources. Observed keys do not replace successful completion payload keys. A retired read's known completed prefix may be available through getReadRegion before fetching; observed keys are published only by fetching. Fetching and cleanup do not repeat retired adapter callbacks. An original queued IoError remains owned until fetched or group destruction. Group setup through begin consumes the plan on success and failure. Its own plan-validation and native-setup IoError use IoOperation::Configure / IoTarget::TransferGroup, preserving reason and system-code details. An adapter's original owned checked Error propagates unchanged, not relabeled or reconstructed. Failed setup releases plan loans, leaves no active group, and submits no work. Construction and copying do not retire work, release loans, or grant buffer access. The compiler declares writable getNextCompletion(Wait $wait): TransferWaitResult, with ambient IoError transport.",
         ),
         _ => None,
     }
@@ -7685,11 +8058,6 @@ fn collection_method(
 
 fn collection_property(receiver: &ResolvedType, property: &str) -> Option<&'static str> {
     let collection = collection_receiver_type(receiver);
-    if let Some(member) = byte_intrinsics::member(collection, property)
-        .filter(|member| member.kind == ByteMemberKind::Property)
-    {
-        return Some(member.documentation);
-    }
     match (collection, property) {
         (
             ResolvedType::List(_)
@@ -7741,63 +8109,6 @@ fn collection_receiver_type(receiver: &ResolvedType) -> &ResolvedType {
         ResolvedType::SharedHandle(kind, payload) if kind.is_access() => payload.as_ref(),
         receiver => receiver,
     }
-}
-
-pub(crate) fn byte_signature(receiver: &ResolvedType, member: &ByteIntrinsic) -> String {
-    let result = display_resolved_type(&member.return_type);
-    if member.kind == ByteMemberKind::Property {
-        return format!("{result} ${}", member.name);
-    }
-    let parameters = member
-        .parameters
-        .iter()
-        .map(|parameter| {
-            format!(
-                "{} ${}",
-                display_resolved_type(&parameter.ty),
-                parameter.name
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let prefix = match member.receiver_mode {
-        None => "static ",
-        Some(ReceiverMode::Writable) => "writable ",
-        Some(ReceiverMode::Consuming) => "consuming ",
-        Some(ReceiverMode::Readonly) => "",
-    };
-    format!(
-        "{prefix}function {}::{}({parameters}): {result}",
-        display_resolved_type(receiver),
-        member.name
-    )
-}
-
-fn byte_completions(
-    receiver: &ResolvedType,
-    writable: bool,
-    is_static: bool,
-) -> Vec<SemanticCompletion> {
-    let kinds: &[ByteMemberKind] = if is_static {
-        &[ByteMemberKind::StaticMethod]
-    } else {
-        &[ByteMemberKind::Method, ByteMemberKind::Property]
-    };
-    kinds
-        .iter()
-        .flat_map(|kind| byte_intrinsics::members(receiver, *kind))
-        .filter(|member| writable || member.receiver_mode != Some(ReceiverMode::Writable))
-        .map(|member| SemanticCompletion {
-            label: member.name.to_string(),
-            kind: if member.kind == ByteMemberKind::Property {
-                10
-            } else {
-                2
-            },
-            detail: byte_signature(receiver, &member),
-            documentation: Some(member.documentation.to_string()),
-        })
-        .collect()
 }
 
 pub(crate) fn string_property_completions() -> Vec<SemanticCompletion> {
@@ -8057,37 +8368,52 @@ fn attribute_application_documentation(application: &AttributeApplication) -> St
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let (heading, compiler_note) = match application.canonical_class_name.as_str() {
-        "Test" => (
-            "Test - Compiler-Known Attribute Metadata".to_string(),
-            "\n\n**Execution Lands In Stage 33 Baton Test Orchestration**",
-        ),
-        "PHPExport" => (
-            "PHPExport - Compiler-Known Attribute Metadata".to_string(),
-            "\n\n**Bridge Semantics Land In Stage 41**",
-        ),
-        _ => (
-            format!("Attribute `{}`", application.canonical_class_name),
-            "",
-        ),
+    let name = application.canonical_class_name.as_str();
+    let heading = match name {
+        "Test" | "PHPExport" => format!("{name} - Compiler-Known Attribute Metadata"),
+        _ => format!("Attribute `{name}`"),
+    };
+    let effect = crate::compiler_known_types::attribute_effect(name);
+    let meaning = match (name, effect) {
+        (_, Some(effect)) => effect,
+        ("PHPExport", None) => {
+            "**Metadata Only**\n\n**No Runtime Reflection**\n\n**Bridge Semantics Land In Stage 41**"
+        }
+        (_, None) => "**Metadata Only**\n\n**No Runtime Reflection**",
     };
     format!(
-        "**{heading}**\n\nTarget: {}\n\nArguments:\n{arguments}\n\n**Metadata Only**\n\n**No Runtime Reflection**{compiler_note}",
+        "**{heading}**\n\nTarget: {}\n\nArguments:\n{arguments}\n\n{meaning}",
         attribute_target_display(&application.target),
     )
+}
+
+/// An attribute target's protocol name, such as `foreignFunction`, in words.
+fn target_words(protocol_name: &str) -> String {
+    let mut words = String::new();
+    for character in protocol_name.chars() {
+        if character.is_ascii_uppercase() {
+            words.push(' ');
+        }
+        words.push(character.to_ascii_lowercase());
+    }
+    words
 }
 
 fn attribute_target_display(target: &AttributeTarget) -> String {
     match target {
         AttributeTarget::GlobalDeclaration { declaration, kind } => {
-            format!("{} `{}`", kind.protocol_name(), declaration.qualified_name)
+            format!(
+                "{} `{}`",
+                target_words(kind.protocol_name()),
+                declaration.qualified_name
+            )
         }
         AttributeTarget::ExternBlock { .. } => "`extern \"C\"` block".to_string(),
         AttributeTarget::ClassMember {
             class, kind, name, ..
         } => format!(
             "{} `{}::{name}`",
-            kind.protocol_name(),
+            target_words(kind.protocol_name()),
             class.qualified_name
         ),
         AttributeTarget::CallableParameter {
@@ -8138,6 +8464,20 @@ fn attribute_value_display(value: &AttributeValue) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+}
+
+/// Adds a callable's Safety section unless its own comment already gave it.
+fn append_safety(documentation: &mut Option<String>, safety: Option<&str>) {
+    let Some(safety) = safety else {
+        return;
+    };
+    let section = source_documentation::safety_section(safety);
+    if !documentation
+        .as_ref()
+        .is_some_and(|documentation| documentation.contains(&section))
+    {
+        append_documentation(documentation, &section);
     }
 }
 
@@ -8291,7 +8631,7 @@ fn compiler_test_module_hover() -> &'static str {
     "`Doria\\Std\\Test`\n\nCompiler-owned development-source testing module. It provides behavioral declarations, expectations, explicit failure, and `AssertionError`; it is not part of the main-source prelude."
 }
 
-fn compiler_test_member_hover(name: &str) -> Option<&'static str> {
+pub(crate) fn compiler_test_member_hover(name: &str) -> Option<&'static str> {
     match name {
         doriac::compiler_known_test::DESCRIBE => Some(
             "```doria\ndescribe(string $description, function(): void $body): void\n```\n\nDeclares a nested behavioral test suite in development source. The description is const-evaluated and the compiler preserves authored hierarchy and source ranges.",
@@ -8387,7 +8727,7 @@ fn test_assertion_effect_documentation(effects: &[ResolvedType]) -> String {
 }
 
 fn closure_target_capabilities() -> &'static str {
-    "**Execution capability:** Executable In Debug And Native Targets\n\n**PHP compatibility:** Explicit closure lowering is available when the program's value families and operations are supported by the PHP backend."
+    "**Execution capability:** Debug And Native Targets And PHP Output"
 }
 
 fn invocation_mode_name(mode: FunctionInvocationMode) -> &'static str {
@@ -8510,7 +8850,7 @@ fn nominal_condition_signature(condition: Option<&NominalCondition>) -> String {
 fn function_signature(
     function: &FunctionDecl,
     container: Option<&str>,
-    presentation: &ParameterPresentation,
+    presentation: &CallablePresentation,
 ) -> String {
     let mut modifiers = Vec::new();
     if matches!(function.access, MemberAccess::Internal) {
@@ -8529,6 +8869,12 @@ fn function_signature(
     }
     if function.is_static {
         modifiers.push("static");
+    }
+    if !function.linkage.is_doria() {
+        modifiers.push("extern \"C\"");
+    }
+    if function.unsafe_span.is_some() {
+        modifiers.push("unsafe");
     }
 
     let prefix = if modifiers.is_empty() {
@@ -8583,6 +8929,9 @@ fn override_stub(function: &FunctionDecl) -> String {
     if function.is_static {
         modifiers.push("static");
     }
+    if function.unsafe_span.is_some() {
+        modifiers.push("unsafe");
+    }
     let parameters = function
         .params
         .iter()
@@ -8617,7 +8966,7 @@ fn override_stub(function: &FunctionDecl) -> String {
     )
 }
 
-fn parameter_signature(parameter: &Param, presentation: &ParameterPresentation) -> String {
+fn parameter_signature(parameter: &Param, presentation: &CallablePresentation) -> String {
     let mut parts = Vec::new();
     if parameter.borrow_span.is_some() {
         parts.push("borrow".to_string());
@@ -8912,93 +9261,6 @@ fn method_hierarchy_documentation(
     format!(
         "**Hierarchy Method Role:** {role}\n\n**Effective Receiver:** {receiver}\n\n**Source Dispatch:** {dispatch}"
     )
-}
-
-fn phpdoc_before(text: &str, declaration_start: usize) -> Option<String> {
-    let prefix = text.get(..declaration_start)?.trim_end();
-    if !prefix.ends_with("*/") {
-        return None;
-    }
-    let start = prefix.rfind("/**")?;
-    let raw = prefix.get(start + 3..prefix.len().saturating_sub(2))?;
-    let lines = raw
-        .lines()
-        .map(|line| {
-            let line = line.trim();
-            line.strip_prefix('*').unwrap_or(line).trim().to_string()
-        })
-        .collect::<Vec<_>>();
-
-    render_phpdoc(&lines)
-}
-
-fn render_phpdoc(lines: &[String]) -> Option<String> {
-    let mut narrative = Vec::new();
-    let mut parameters = Vec::new();
-    let mut returns = Vec::new();
-    let mut throws = Vec::new();
-    let mut tags = Vec::new();
-
-    for line in lines {
-        if let Some(rest) = line.strip_prefix("@param ") {
-            parameters.push(render_doc_tag(rest, 2));
-        } else if let Some(rest) = line.strip_prefix("@return ") {
-            returns.push(render_doc_tag(rest, 1));
-        } else if let Some(rest) = line.strip_prefix("@throws ") {
-            throws.push(render_doc_tag(rest, 1));
-        } else if line.starts_with('@') {
-            tags.push(format!("`{line}`"));
-        } else {
-            narrative.push(line.clone());
-        }
-    }
-
-    let mut sections = Vec::new();
-    let narrative = trim_blank_lines(&narrative).join("\n");
-    if !narrative.is_empty() {
-        sections.push(narrative);
-    }
-    push_doc_section(&mut sections, "Parameters", &parameters);
-    push_doc_section(&mut sections, "Returns", &returns);
-    push_doc_section(&mut sections, "Throws", &throws);
-    push_doc_section(&mut sections, "Tags", &tags);
-
-    (!sections.is_empty()).then(|| sections.join("\n\n"))
-}
-
-fn render_doc_tag(value: &str, code_parts: usize) -> String {
-    let mut parts = value.split_whitespace();
-    let mut code = Vec::new();
-    for _ in 0..code_parts {
-        if let Some(part) = parts.next() {
-            code.push(part);
-        }
-    }
-    let description = parts.collect::<Vec<_>>().join(" ");
-    if description.is_empty() {
-        format!("- `{}`", code.join(" "))
-    } else {
-        format!("- `{}`: {description}", code.join(" "))
-    }
-}
-
-fn push_doc_section(sections: &mut Vec<String>, title: &str, entries: &[String]) {
-    if !entries.is_empty() {
-        sections.push(format!("**{title}**\n\n{}", entries.join("\n")));
-    }
-}
-
-fn trim_blank_lines(lines: &[String]) -> &[String] {
-    let start = lines
-        .iter()
-        .position(|line| !line.is_empty())
-        .unwrap_or(lines.len());
-    let end = lines
-        .iter()
-        .rposition(|line| !line.is_empty())
-        .map(|index| index + 1)
-        .unwrap_or(start);
-    &lines[start..end]
 }
 
 fn tokens_in_span(tokens: &[Token], span: Span) -> impl Iterator<Item = &Token> {
@@ -10557,7 +10819,6 @@ function main(): void
             "An adapter's original owned checked Error propagates unchanged, not relabeled or reconstructed",
             "Failed setup releases plan loans, leaves no active group, and submits no work",
             "The compiler declares writable getNextCompletion(Wait $wait): TransferWaitResult",
-            "Tooling validation and pinned-compiler integration remain pending",
         ] {
             assert!(documentation.contains(expected), "{documentation}");
         }
@@ -12624,7 +12885,7 @@ function label(mixed $value): string
             .contains("Compiler-resolved function value after flow narrowing"));
         assert!(narrowed
             .markdown
-            .contains("Executable In Debug And Native Targets"));
+            .contains("Debug And Native Targets And PHP Output"));
         assert!(!narrowed.markdown.contains("mixed $value"));
 
         let invocation = snapshot
@@ -13081,7 +13342,8 @@ function main(): void
             .iter()
             .find(|item| item.label == "byteRegion")
             .unwrap();
-        let intrinsic = byte_intrinsics::member(&ResolvedType::String, "byteRegion").unwrap();
+        let intrinsic =
+            doriac::byte_intrinsics::member(&ResolvedType::String, "byteRegion").unwrap();
         assert_eq!(view.kind, 10);
         assert_eq!(
             view.detail,
@@ -14609,7 +14871,7 @@ function inspectString<T implements Transform<string>>(T $processor, string $inp
                 })
             }).unwrap();
             assert_eq!(
-                function_signature(method, Some("Resource"), &ParameterPresentation::default()),
+                function_signature(method, Some("Resource"), &CallablePresentation::default()),
                 expected
             );
             assert!(override_stub(method).starts_with("override consuming function finish(): int"));
@@ -15356,6 +15618,7 @@ function inspect(take FirstError $failure): void throws Error
                 snapshot.signature_help_at_offset(offset),
                 Some(vec![SignatureHelp {
                     label: label.to_string(),
+                    documentation: None,
                     active_parameter,
                 }])
             );
@@ -15612,8 +15875,7 @@ function main(): void
             "Owned taking capture of `$copy`",
             "Writable Repeatable",
             "Nonescaping",
-            "Executable In Debug And Native Targets",
-            "Explicit closure lowering is available when the program's value families and operations are supported by the PHP backend",
+            "**Execution capability:** Debug And Native Targets And PHP Output",
         ] {
             assert!(
                 operation.markdown.contains(expected),
@@ -15870,6 +16132,7 @@ function main(): void
                 ),
                 Some(vec![SignatureHelp {
                     label: "function lookup(int $id, string $name): void".to_string(),
+                    documentation: None,
                     active_parameter,
                 }])
             );

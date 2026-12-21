@@ -12,12 +12,10 @@ call hovers. Other collection families do not receive those algorithms.
 Flow-narrowed function values retain the compiler's exact structural identity
 through `mixed` and nullable storage; the server displays that identity without
 reconstructing tags, effects, invocation modes, or ownership from source text.
-Ordinary editor analysis is target-neutral: it identifies guaranteed debug/native
-execution for valid closures and describes PHP lowering as conditional on the
-program's independently supported PHP surface. Valid closures receive no
+Editor analysis is the same for every target: a valid program runs on the debug
+and native targets and as PHP output. Valid closures receive no
 `E0641` because the compiler has completed their accepted routes; the server does
-not suppress that historical, reserved diagnostic. PHP remains a secondary
-compatibility backend with independent limitations. Stage 30 is complete. Stage
+not suppress that historical, reserved diagnostic. Stage 30 is complete. Stage
 31 is complete. Stage 32 is complete. Attribute completion, hover, navigation, references, rename, semantic
 tokens, and diagnostics consume compiler-owned schemas, canonical identities,
 bound constant values, and source spans. The server does not execute attribute

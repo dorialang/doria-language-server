@@ -57,6 +57,59 @@ pub(crate) struct IndexedHover {
     pub(crate) markdown: String,
 }
 
+impl IndexedHover {
+    /// The paragraphs this hover adds to one that already shows `shown`.
+    pub(crate) fn beyond(&self, shown: &str) -> Option<String> {
+        let shown = markdown_paragraphs(shown)
+            .into_iter()
+            .map(without_namespaces)
+            .collect::<HashSet<_>>();
+        let added = markdown_paragraphs(&self.markdown)
+            .into_iter()
+            .filter(|paragraph| !shown.contains(&without_namespaces(paragraph)))
+            .collect::<Vec<_>>();
+        (!added.is_empty()).then(|| added.join("\n\n"))
+    }
+}
+
+/// `text` with every qualified name cut to its last segment, so that two
+/// spellings of one declaration compare equal.
+fn without_namespaces(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut segment = 0;
+    for character in text.chars() {
+        if character == '\\' && result.len() > segment {
+            result.truncate(segment);
+            continue;
+        }
+        result.push(character);
+        if !(character == '_' || character.is_alphanumeric()) {
+            segment = result.len();
+        }
+    }
+    result
+}
+
+/// The paragraphs of `markdown`, each code fence whole.
+fn markdown_paragraphs(markdown: &str) -> Vec<&str> {
+    let mut paragraphs = Vec::new();
+    let mut start = 0;
+    let mut fenced = false;
+    let mut offset = 0;
+    for line in markdown.split_inclusive('\n') {
+        if line.starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced && line.trim().is_empty() {
+            paragraphs.push(markdown[start..offset].trim());
+            start = offset;
+        }
+        offset += line.len();
+    }
+    paragraphs.push(markdown[start..].trim());
+    paragraphs.retain(|paragraph| !paragraph.is_empty());
+    paragraphs
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IndexedCompletion {
     pub(crate) label: String,
@@ -1694,11 +1747,12 @@ impl OpenDocumentIndex {
             kind_name(*kind, &symbol.qualified_name),
             symbol.qualified_name
         );
-        if let Some(ty) = doriac::inline_value::InlineValueKind::for_name(&symbol.qualified_name) {
-            markdown.push_str(&format!(
-                "\n\n{}",
-                crate::analysis::inline_value_documentation(ty)
-            ));
+        if *kind == GlobalSymbolKind::CompilerKnownType {
+            if let Some(documentation) =
+                crate::compiler_known_types::documentation(&symbol.qualified_name)
+            {
+                markdown.push_str(&format!("\n\n{documentation}"));
+            }
         }
         if let Some(declaration) = self.declaration_hovers.get(&symbol) {
             if !declaration.is_empty() && !markdown.contains(declaration) {
@@ -1788,9 +1842,9 @@ impl OpenDocumentIndex {
                 // a namespace declaration's name holds namespace segments only.
                 None if qualifier.is_empty() || !declarations_allowed => {}
                 None => {
-                    completions.entry(rest.to_string()).or_insert_with(|| {
-                        completion(rest.to_string(), kind, &symbol.qualified_name)
-                    });
+                    completions
+                        .entry(rest.to_string())
+                        .or_insert_with(|| self.symbol_completion(rest.to_string(), kind, symbol));
                 }
             }
         }
@@ -1830,7 +1884,7 @@ impl OpenDocumentIndex {
             }
             completions.insert(
                 source_name.clone(),
-                completion(source_name.clone(), *kind, &symbol.qualified_name),
+                self.symbol_completion(source_name.clone(), *kind, symbol),
             );
         }
         for (alias, source_target, target) in &document.imports {
@@ -1847,7 +1901,7 @@ impl OpenDocumentIndex {
             }
             completions.insert(
                 alias.clone(),
-                import_completion(alias, source_target, target.as_ref(), kind),
+                self.import_completion(alias, source_target, target.as_ref(), kind),
             );
         }
         for (name, symbol, kind) in &document.compiler_known {
@@ -1889,7 +1943,7 @@ impl OpenDocumentIndex {
                 };
                 completions
                     .entry(label.clone())
-                    .or_insert_with(|| completion(label, *kind, &symbol.qualified_name));
+                    .or_insert_with(|| self.symbol_completion(label, *kind, symbol));
             }
         }
         let mut completions = completions.into_values().collect::<Vec<_>>();
@@ -2537,9 +2591,6 @@ fn kind_name(kind: GlobalSymbolKind, qualified_name: &str) -> &'static str {
 }
 
 fn completion_kind(kind: GlobalSymbolKind, qualified_name: &str) -> u32 {
-    if doriac::inline_value::InlineValueKind::for_name(qualified_name).is_some() {
-        return 22;
-    }
     match kind {
         GlobalSymbolKind::Class => 7,
         GlobalSymbolKind::Enum => 13,
@@ -2549,7 +2600,9 @@ fn completion_kind(kind: GlobalSymbolKind, qualified_name: &str) -> u32 {
         | GlobalSymbolKind::CompilerKnownTestDeclaration => 3,
         GlobalSymbolKind::Constant => 21,
         GlobalSymbolKind::ForeignAggregate => 22,
-        GlobalSymbolKind::CompilerKnownType => 25,
+        GlobalSymbolKind::CompilerKnownType => {
+            crate::compiler_known_types::completion_kind(qualified_name)
+        }
         GlobalSymbolKind::CompilerKnownAttribute => 7,
     }
 }
@@ -2575,36 +2628,62 @@ fn import_targets(
         .collect()
 }
 
-fn import_completion(
-    alias: &str,
-    source_target: &str,
-    target: Option<&GlobalSymbolId>,
-    kind: GlobalSymbolKind,
-) -> IndexedCompletion {
-    let detail = target.map_or_else(
-        || format!("Unresolved import `{source_target}`"),
-        |target| {
-            format!(
-                "Imported {} `{}`",
-                kind_name(kind, &target.qualified_name),
-                target.qualified_name
-            )
-        },
-    );
-    IndexedCompletion {
-        label: alias.to_string(),
-        kind: completion_kind(
-            kind,
-            target.map_or(source_target, |target| target.qualified_name.as_str()),
-        ),
-        detail,
-        documentation: None,
-        insert_text: None,
-        snippet: false,
-    }
-}
-
 impl OpenDocumentIndex {
+    /// A completion shows a function with its documentation, Safety section
+    /// included, and a compiler-known type with what it is.
+    fn symbol_documentation(
+        &self,
+        kind: GlobalSymbolKind,
+        symbol: &GlobalSymbolId,
+    ) -> Option<String> {
+        if kind == GlobalSymbolKind::Function {
+            return self.declaration_hovers.get(symbol).cloned();
+        }
+        known_type_documentation(kind, &symbol.qualified_name)
+    }
+
+    fn symbol_completion(
+        &self,
+        label: String,
+        kind: GlobalSymbolKind,
+        symbol: &GlobalSymbolId,
+    ) -> IndexedCompletion {
+        IndexedCompletion {
+            documentation: self.symbol_documentation(kind, symbol),
+            ..completion(label, kind, &symbol.qualified_name)
+        }
+    }
+
+    fn import_completion(
+        &self,
+        alias: &str,
+        source_target: &str,
+        target: Option<&GlobalSymbolId>,
+        kind: GlobalSymbolKind,
+    ) -> IndexedCompletion {
+        let detail = target.map_or_else(
+            || format!("Unresolved import `{source_target}`"),
+            |target| {
+                format!(
+                    "Imported {} `{}`",
+                    kind_name(kind, &target.qualified_name),
+                    target.qualified_name
+                )
+            },
+        );
+        IndexedCompletion {
+            label: alias.to_string(),
+            kind: completion_kind(
+                kind,
+                target.map_or(source_target, |target| target.qualified_name.as_str()),
+            ),
+            detail,
+            documentation: target.and_then(|target| self.symbol_documentation(kind, target)),
+            insert_text: None,
+            snippet: false,
+        }
+    }
+
     /// The imports of one source in `facts`, offered the way an indexed
     /// document's imports are. Used for a source that does not parse as
     /// written, whose facts come from a repaired copy.
@@ -2635,21 +2714,33 @@ impl OpenDocumentIndex {
                             .or_else(|| self.symbol_kinds.get(target).copied())
                     })
                     .unwrap_or(GlobalSymbolKind::Class);
-                import_completion(&import.alias, &import.target, target.as_ref(), kind)
+                self.import_completion(&import.alias, &import.target, target.as_ref(), kind)
             })
             .collect()
     }
 }
 
-/// The completion item the index offers for a declaration.
+/// The completion item the index offers for a declaration whose own hover is
+/// `hover`.
 pub(crate) fn declaration_completion(
     declaration: &doriac::names::GlobalSymbolDeclaration,
+    hover: Option<String>,
 ) -> IndexedCompletion {
-    completion(
-        declaration.source_name.clone(),
-        declaration.kind,
-        &declaration.qualified_name,
-    )
+    IndexedCompletion {
+        documentation: hover.filter(|_| declaration.kind == GlobalSymbolKind::Function),
+        ..completion(
+            declaration.source_name.clone(),
+            declaration.kind,
+            &declaration.qualified_name,
+        )
+    }
+}
+
+/// What the compiler's own type `qualified_name` is.
+fn known_type_documentation(kind: GlobalSymbolKind, qualified_name: &str) -> Option<String> {
+    (kind == GlobalSymbolKind::CompilerKnownType)
+        .then(|| crate::compiler_known_types::documentation(qualified_name))
+        .flatten()
 }
 
 fn completion(label: String, kind: GlobalSymbolKind, qualified_name: &str) -> IndexedCompletion {
@@ -2657,7 +2748,7 @@ fn completion(label: String, kind: GlobalSymbolKind, qualified_name: &str) -> In
         label,
         kind: completion_kind(kind, qualified_name),
         detail: format!("{} `{qualified_name}`", kind_name(kind, qualified_name)),
-        documentation: None,
+        documentation: known_type_documentation(kind, qualified_name),
         insert_text: None,
         snippet: false,
     }
@@ -2701,16 +2792,20 @@ fn attribute_schema_completion_documentation(schema: &AttributeClassSchema) -> S
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let effect = crate::compiler_known_types::attribute_effect(&schema.canonical_name)
+        .unwrap_or("Metadata only. Attribute constructors are not executed.");
     format!(
-        "```doria\n#[{}({signature})]\n```\n\nMetadata only. Attribute constructors are not executed.",
+        "```doria\n#[{}({signature})]\n```\n\n{effect}",
         schema.canonical_name
     )
 }
 
 fn compiler_known_attribute_documentation(name: &str) -> String {
+    if let Some(effect) = crate::compiler_known_types::attribute_effect(name) {
+        return effect.to_string();
+    }
     match name {
         "Attribute" => "Marks a readonly, non-generic class as a typed attribute schema. Metadata only; constructors are not executed and no runtime reflection is provided.",
-        "Test" => "Compiler-known test metadata. Execution lands in Stage 33 Baton test orchestration.",
         "PHPExport" => "Compiler-known bridge metadata. Bridge semantics land in Stage 41.",
         _ => "Compiler-known attribute metadata.",
     }
