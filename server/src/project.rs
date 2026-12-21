@@ -220,6 +220,7 @@ impl ProjectDocument {
                             .selected_target
                             .active_scopes
                             .clone(),
+                        windows_subsystem: None,
                     },
                     packages: plan_packages,
                     compiler: self.tooling_build_plan.compiler.clone(),
@@ -455,7 +456,7 @@ pub(crate) fn test_project(
 ) -> ProjectDocument {
     use doriac::build_plan::{
         CompilerOptions, CompilerTarget, Package, SelectedTarget, Source, SourceScope, TargetKind,
-        BUILD_PLAN_SCHEMA_VERSION,
+        UnsafePolicy, BUILD_PLAN_SCHEMA_VERSION,
     };
 
     let compiler_package = "acme/app";
@@ -510,6 +511,7 @@ pub(crate) fn test_project(
                 kind: TargetKind::Library,
                 entry_source: None,
                 active_scopes: vec![SourceScope::Main],
+                windows_subsystem: None,
             },
             packages: vec![Package {
                 identity: compiler_package.to_string(),
@@ -517,6 +519,8 @@ pub(crate) fn test_project(
                 namespace_mappings: Vec::new(),
                 sources: plan_sources,
                 dependencies: Vec::new(),
+                native_libraries: Vec::new(),
+                unsafe_policy: Some(UnsafePolicy::Allow),
             }],
             compiler: CompilerOptions {
                 target: CompilerTarget::Debug,
@@ -549,7 +553,7 @@ pub(crate) fn test_project(
 mod tests {
     use doriac::build_plan::{
         CompilerOptions, CompilerTarget, Package, SelectedTarget, Source, SourceScope, TargetKind,
-        BUILD_PLAN_SCHEMA_VERSION,
+        UnsafePolicy, BUILD_PLAN_SCHEMA_VERSION,
     };
     use serde_json::{json, Value};
 
@@ -569,6 +573,7 @@ mod tests {
                 kind: TargetKind::Library,
                 entry_source: None,
                 active_scopes: vec![SourceScope::Main],
+                windows_subsystem: None,
             },
             packages: vec![Package {
                 identity: "acme/app".to_string(),
@@ -582,6 +587,8 @@ mod tests {
                     generated_for: None,
                 }],
                 dependencies: Vec::new(),
+                native_libraries: Vec::new(),
+                unsafe_policy: Some(UnsafePolicy::Allow),
             }],
             compiler: CompilerOptions {
                 target: CompilerTarget::Debug,
@@ -792,7 +799,8 @@ mod tests {
                         "origin": "explicit",
                         "generatedFor": null
                     }],
-                    "dependencies": []
+                    "dependencies": [],
+                    "unsafePolicy": "allow"
                 }),
                 json!({
                     "identity": "acme/support",
@@ -805,7 +813,8 @@ mod tests {
                         "origin": "autoload",
                         "generatedFor": null
                     }],
-                    "dependencies": []
+                    "dependencies": [],
+                    "unsafePolicy": "allow"
                 }),
             ]);
 

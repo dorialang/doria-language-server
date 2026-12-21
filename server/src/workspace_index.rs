@@ -2528,6 +2528,7 @@ fn kind_name(kind: GlobalSymbolKind, qualified_name: &str) -> &'static str {
         GlobalSymbolKind::Trait => "Trait",
         GlobalSymbolKind::Function => "Function",
         GlobalSymbolKind::Constant => "Constant",
+        GlobalSymbolKind::ForeignAggregate => "Foreign Struct Or Union",
         GlobalSymbolKind::CompilerKnownType => "Compiler-Known Type",
         GlobalSymbolKind::CompilerKnownIntrinsic => "Language Intrinsic",
         GlobalSymbolKind::CompilerKnownAttribute => "Compiler-Known Attribute",
@@ -2547,6 +2548,7 @@ fn completion_kind(kind: GlobalSymbolKind, qualified_name: &str) -> u32 {
         | GlobalSymbolKind::CompilerKnownIntrinsic
         | GlobalSymbolKind::CompilerKnownTestDeclaration => 3,
         GlobalSymbolKind::Constant => 21,
+        GlobalSymbolKind::ForeignAggregate => 22,
         GlobalSymbolKind::CompilerKnownType => 25,
         GlobalSymbolKind::CompilerKnownAttribute => 7,
     }

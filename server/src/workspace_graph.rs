@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use doriac::build_plan::{
     BuildPlan, BuildPlanDocument, CompilerOptions, CompilerTarget, Package, SelectedTarget, Source,
-    SourceOrigin, SourceScope, TargetKind, BUILD_PLAN_SCHEMA_VERSION,
+    SourceOrigin, SourceScope, TargetKind, UnsafePolicy, BUILD_PLAN_SCHEMA_VERSION,
 };
 use doriac::compilation_graph::{
     compilation_context, package_visible_packages, visible_packages, GraphCompleteness,
@@ -107,6 +107,7 @@ pub(crate) fn analyze_open_graph(
             kind: TargetKind::Library,
             entry_source: None,
             active_scopes: vec![SourceScope::Main],
+            windows_subsystem: None,
         },
         packages: vec![Package {
             identity: package_name.to_string(),
@@ -114,6 +115,8 @@ pub(crate) fn analyze_open_graph(
             namespace_mappings: Vec::new(),
             sources: planned_sources,
             dependencies: Vec::new(),
+            native_libraries: Vec::new(),
+            unsafe_policy: Some(UnsafePolicy::Allow),
         }],
         compiler: CompilerOptions {
             target: CompilerTarget::Debug,

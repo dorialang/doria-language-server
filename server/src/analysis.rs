@@ -220,6 +220,15 @@ fn documentation_targets(program: &Program) -> Vec<DocumentationTarget> {
                     .map(|ty| vec![format!("@var {ty}")])
                     .unwrap_or_default(),
             }),
+            // The declarations of a block follow it as functions.
+            Item::ExternBlock(block) => targets.push(DocumentationTarget {
+                start: block.span.start,
+                tags: Vec::new(),
+            }),
+            Item::ForeignAggregate(aggregate) => targets.push(DocumentationTarget {
+                start: aggregate.span.start,
+                tags: Vec::new(),
+            }),
             Item::Statement(_) => {}
         }
     }
@@ -4930,6 +4939,18 @@ impl<'a> SnapshotBuilder<'a> {
                 }
                 Item::Function(function) => self.visit_function_body(function, None, None),
                 Item::Constant(constant) => self.visit_expr(&constant.initializer, None, None),
+                Item::ForeignAggregate(aggregate) => {
+                    for default in aggregate
+                        .fields
+                        .iter()
+                        .flatten()
+                        .filter_map(|field| field.default.as_ref())
+                    {
+                        self.visit_expr(default, None, None);
+                    }
+                }
+                // The declarations of a block follow it as functions.
+                Item::ExternBlock(_) => {}
                 Item::Statement(statement) => self.visit_stmt(statement, None, None),
             }
         }
@@ -5630,7 +5651,9 @@ impl<'a> SnapshotBuilder<'a> {
                     self.visit_expr(&argument.value, current_class, parent_class);
                 }
             }
-            Expr::FunctionCall { name, args, span } => {
+            Expr::FunctionCall {
+                name, args, span, ..
+            } => {
                 for argument in args {
                     self.visit_expr(&argument.value, current_class, parent_class);
                 }
@@ -8059,6 +8082,7 @@ fn attribute_target_display(target: &AttributeTarget) -> String {
         AttributeTarget::GlobalDeclaration { declaration, kind } => {
             format!("{} `{}`", kind.protocol_name(), declaration.qualified_name)
         }
+        AttributeTarget::ExternBlock { .. } => "`extern \"C\"` block".to_string(),
         AttributeTarget::ClassMember {
             class, kind, name, ..
         } => format!(

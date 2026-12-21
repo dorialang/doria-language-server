@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use doriac::build_plan::UnsafePolicy;
 use doriac::builtins::Builtin;
 use doriac::diagnostics::{
     prepare_diagnostics, Diagnostic, DiagnosticFix, DiagnosticSeverity, DiagnosticSource,
@@ -2451,6 +2452,7 @@ impl Server {
             edition: Edition::Doria2026,
             package: PackageIdentity::Named(package.clone()),
             source: SourceIdentity(format!("{package}:{relative_path}")),
+            unsafe_policy: UnsafePolicy::Allow,
         }
     }
 
@@ -2705,6 +2707,7 @@ impl Server {
                             edition: Edition::Doria2026,
                             package: PackageIdentity::Named(package.clone()),
                             source: SourceIdentity(display_path.clone()),
+                            unsafe_policy: UnsafePolicy::Allow,
                         };
                         let Some(document) = self.documents.get_mut(uri) else {
                             continue;
@@ -5333,7 +5336,7 @@ mod tests {
         // words at all, so none of them can be written.
         for word in doriac::lexer::RESERVED_WORDS
             .iter()
-            .chain(&["unsafe", "extern", "get", "set", "declare"])
+            .chain(&["get", "set", "struct", "union"])
         {
             assert!(!labels.iter().any(|label| label == word), "{word}");
         }
@@ -12296,6 +12299,7 @@ describe("🧪 suite", function (): void {
                 edition: Edition::Doria2026,
                 package: PackageIdentity::Named(package.to_string()),
                 source: SourceIdentity(source_name.to_string()),
+                unsafe_policy: UnsafePolicy::Allow,
             },
             scope: doriac::build_plan::SourceScope::Development,
             origin: doriac::build_plan::SourceOrigin::Explicit,

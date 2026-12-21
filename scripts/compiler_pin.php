@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-const DORIA_COMPILER_AUTHORITY_REVISION = 'bd6ca3f48616a55955420bbca697e4b1dbaff45e';
+const DORIA_COMPILER_AUTHORITY_REVISION = '0b30f52c8a5338ab59180ee78c3fdab5573c8330';
 
 function doria_compiler_revision(string $manifest): ?string
 {

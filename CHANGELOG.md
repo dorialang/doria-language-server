@@ -10,8 +10,19 @@ This project follows the Doria toolchain CalVer.
   `1e20`, `1E20`, `1.5e-3` or `1.5e+3`, as one number. VS Code left `1e20`
   unhighlighted and JetBrains split it into a number and a name. An
   exponent with no digits, such as `1e`
-  or `1.5e-`, is shown as invalid, as the compiler rejects it. Diagnostics
-  for these literals follow the compiler once its pin includes them.
+  or `1.5e-`, is shown as invalid, as the compiler rejects it.
+- Diagnostics follow compiler 0b30f52. The editor now checks:
+  - unsafe code and foreign functions: `unsafe`, `extern "C"` blocks,
+    foreign structs and unions, C-callable functions, `Doria\Std\Ffi` and
+    `declare(unsafe: "deny");` (E0784 to E0809 and E0813 to E0817);
+  - type arguments stated at a call, such as `first<int>($values)` (E0811
+    and E0812);
+  - `foreach` over byte and array regions, and E0810 for a value `foreach`
+    cannot walk;
+  - a default on a `writable` parameter, which lends the caller's storage
+    and so cannot have one (E0818);
+  - float literals with exponents, and L0001 for an exponent with no
+    digits.
 - Diagnostics follow compiler 8d3c019: a `writable` foreach over a readonly
   collection reports E0201 in the editor, and a promoted constructor
   parameter may be `take writable` to own a writable property.
@@ -59,7 +70,7 @@ This project follows the Doria toolchain CalVer.
   position, types are offered, and after `new` only class types.
   - Removed: the words the compiler does not lex as keywords are no longer
     offered. These are `async`, `await`, `spawn` and `scope` (reserved) and
-    `unsafe`, `extern`, `get`, `set` and `declare` (not Doria words). The
+    `get` and `set` (not keywords). The
     "planned Doria keyword" detail is gone with them.
   - Removed: `object` and `resource` are no longer offered, `void` only as
     a return type, and `null` only where an expression may begin.
