@@ -53,10 +53,15 @@ This project follows the Doria toolchain CalVer.
   unhighlighted and JetBrains split it into a number and a name. An
   exponent with no digits, such as `1e`
   or `1.5e-`, is shown as invalid, as the compiler rejects it.
-- Diagnostics follow compiler 0b30f52. The editor now checks:
+- Diagnostics follow compiler e6b15bd. The editor now checks:
   - unsafe code and foreign functions: `unsafe`, `extern "C"` blocks,
     foreign structs and unions, C-callable functions, `Doria\Std\Ffi` and
-    `declare(unsafe: "deny");` (E0784 to E0809 and E0813 to E0817);
+    `declare(unsafe: "deny");` (E0785 to E0809 and E0813 to E0817);
+  - array regions over every element type, and E0528 for `copyFrom` when the
+    elements can be neither copied nor cloned, including an unconstrained
+    type parameter;
+  - an element read from an array or collection that may hold `null`: it
+    stays nullable until the program checks it;
   - type arguments stated at a call, such as `first<int>($values)` (E0811
     and E0812);
   - `foreach` over byte and array regions, and E0810 for a value `foreach`

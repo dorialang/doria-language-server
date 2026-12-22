@@ -484,3 +484,47 @@ fn semantic_tokens_cover_foreign_declarations() {
         assert_eq!(legend[*kind as usize], expected, "`{word}` in `{context}`");
     }
 }
+
+#[test]
+fn array_regions_of_every_element_type_follow_the_compiler() {
+    let copy = "{ let writable $view = $to->getWritableRegion(0, 1); return $view->copyFrom($from->getRegion(0, 1)); }";
+    let source = format!(
+        r#"class Leaf {{ function __construct(int $id) {{}} }}
+class Seed implements Cloneable {{
+    function __construct(int $id) {{}}
+    function clone(): self {{ return new Seed($this->id); }}
+}}
+function seeds(writable Seed[] $to, Seed[] $from): int {copy}
+function words(writable string[] $to, string[] $from): int {copy}
+function present((?int)[] $maybe): int {{ ?int $value = $maybe[0]; return $value ?? 0; }}
+"#
+    );
+    let server = valid(&source);
+    let text = hover(&server, &source, "$view->copyFrom", "copyFrom");
+    assert!(text.contains("ArrayRegion<Seed>"), "{text}");
+
+    for (extra, code) in [
+        (
+            format!("function leaves(writable Leaf[] $to, Leaf[] $from): int {copy}"),
+            "E0528",
+        ),
+        (
+            format!("function open<T>(writable T[] $to, T[] $from): int {copy}"),
+            "E0528",
+        ),
+        (
+            "function first((?int)[] $maybe): int { ?int $value = $maybe[0]; int $n = $value; return $n; }"
+                .to_string(),
+            "E0403",
+        ),
+    ] {
+        let server = serve(&format!("{source}{extra}\n"));
+        let codes = server.documents[URI]
+            .analysis
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.code.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(codes, [code], "{extra}");
+    }
+}
