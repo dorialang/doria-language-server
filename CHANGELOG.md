@@ -53,7 +53,7 @@ This project follows the Doria toolchain CalVer.
   unhighlighted and JetBrains split it into a number and a name. An
   exponent with no digits, such as `1e`
   or `1.5e-`, is shown as invalid, as the compiler rejects it.
-- Diagnostics follow compiler e6b15bd. The editor now checks:
+- Diagnostics follow compiler 5ee202a. The editor now checks:
   - unsafe code and foreign functions: `unsafe`, `extern "C"` blocks,
     foreign structs and unions, C-callable functions, `Doria\Std\Ffi` and
     `declare(unsafe: "deny");` (E0785 to E0809 and E0813 to E0817);
