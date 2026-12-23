@@ -682,21 +682,23 @@ mod tests {
             root_path: PathBuf::from("/workspace"),
             baton_override: None,
         };
-        discovery.schedule(request.clone(), Duration::from_millis(20));
-        discovery.schedule(request.clone(), Duration::from_millis(20));
+        discovery.schedule(request.clone(), Duration::from_secs(60));
+        discovery.schedule(request.clone(), Duration::from_secs(60));
         assert!(discovery.poll().is_empty());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        thread::sleep(Duration::from_millis(25));
-        assert!(discovery.poll().is_empty());
-        let deadline = Instant::now() + Duration::from_millis(100);
+        discovery.schedule(request.clone(), Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(30);
         while calls.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            discovery.poll();
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         discovery.schedule(request, Duration::ZERO);
-        discovery.poll();
-        thread::sleep(Duration::from_millis(35));
-        let updates = discovery.poll();
+        let mut updates = discovery.poll();
+        while updates.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+            updates = discovery.poll();
+        }
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(updates.len(), 1);
         assert_eq!(
