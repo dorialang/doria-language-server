@@ -10,8 +10,8 @@ use doriac::trait_composition::EffectiveMemberOrigin;
 
 use crate::analysis::{
     AnalysisSnapshot, AttributeParameterIdentity, AttributeParameterSpelling,
-    ComposedSourcePresentation, HierarchyClass, HierarchyContext, HierarchyMember, MemberIdentity,
-    MemberKind, MemberOccurrence,
+    ComposedSourcePresentation, HierarchyClass, HierarchyContext, HierarchyMember, ImpliedLinkName,
+    MemberIdentity, MemberKind, MemberOccurrence, ParameterOccurrence, ParameterRole,
 };
 use crate::workspace_graph::PackagePlacement;
 
@@ -165,6 +165,28 @@ struct IndexedAttributeParameterOccurrence {
 }
 
 #[derive(Debug, Clone)]
+struct IndexedParameterOccurrence {
+    graph: String,
+    uri: String,
+    occurrence: ParameterOccurrence,
+}
+
+/// Where a declaration stands in the project, whatever graph analyzed it.
+type LocationKey = (String, usize, usize);
+
+/// Every place in the project that names one parameter. A method that
+/// overrides or implements another keeps its parameter names, so the methods
+/// of one family share their parameters.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParameterLocations {
+    pub(crate) declarations: Vec<IndexedLocation>,
+    pub(crate) uses: Vec<IndexedLocation>,
+    pub(crate) labels: Vec<IndexedLocation>,
+    /// A method of the family is declared where no edit can reach it.
+    pub(crate) fixed: bool,
+}
+
+#[derive(Debug, Clone)]
 struct IndexedMemberOccurrence {
     graph: String,
     uri: String,
@@ -203,10 +225,12 @@ pub(crate) struct OpenDocumentIndex {
     implicit_imports: HashSet<GlobalSymbolId>,
     incomplete_packages: HashSet<PackageIdentity>,
     declaration_hovers: HashMap<GlobalSymbolId, String>,
+    implied_link_names: HashMap<GlobalSymbolId, ImpliedLinkName>,
     symbol_access: HashMap<GlobalSymbolId, MemberAccess>,
     attribute_schemas: HashMap<AttributeClassIdentity, AttributeClassSchema>,
     attribute_parameter_occurrences: Vec<IndexedAttributeParameterOccurrence>,
     member_occurrences: Vec<IndexedMemberOccurrence>,
+    parameter_occurrences: Vec<IndexedParameterOccurrence>,
     member_parents: HashMap<String, HashMap<GlobalSymbolId, GlobalSymbolId>>,
     hierarchy_classes: HashMap<String, HashMap<GlobalSymbolId, IndexedHierarchyClass>>,
     hierarchy_members: Vec<IndexedHierarchyMember>,
@@ -426,6 +450,14 @@ impl OpenDocumentIndex {
                     .entry(declaration.id.clone())
                     .or_insert(hover.markdown);
             }
+            if let Some(link) = snapshot
+                .implied_link_names()
+                .iter()
+                .find(|link| link.name_span == declaration.name_span)
+            {
+                self.implied_link_names
+                    .insert(declaration.id.clone(), link.clone());
+            }
             self.occurrences.push(IndexedOccurrence {
                 uri: uri.to_string(),
                 span: declaration.name_span,
@@ -540,6 +572,14 @@ impl OpenDocumentIndex {
                         occurrence,
                     }),
             );
+        self.parameter_occurrences
+            .extend(snapshot.parameter_occurrences().iter().map(|occurrence| {
+                IndexedParameterOccurrence {
+                    graph: graph.to_string(),
+                    uri: uri.to_string(),
+                    occurrence: *occurrence,
+                }
+            }));
         for parent in snapshot.member_parents() {
             self.member_parents
                 .entry(graph.to_string())
@@ -1190,6 +1230,137 @@ impl OpenDocumentIndex {
             .map(|location| (location.uri, location.span.start, location.span.end))
     }
 
+    /// The places that name the parameter at `offset`, or the parameter that
+    /// declares the property there.
+    pub(crate) fn parameter_locations(
+        &self,
+        uri: &str,
+        offset: usize,
+    ) -> Option<ParameterLocations> {
+        let at = |uri: &str, matches: &dyn Fn(&ParameterOccurrence) -> bool| {
+            self.parameter_occurrences.iter().find_map(|candidate| {
+                (candidate.uri == uri && matches(&candidate.occurrence))
+                    .then(|| {
+                        let callable = self
+                            .source_location_key(&candidate.graph, candidate.occurrence.callable)?;
+                        Some((callable, candidate.occurrence.parameter))
+                    })
+                    .flatten()
+            })
+        };
+        let (callable, parameter) = at(uri, &|occurrence| {
+            span_contains_offset(occurrence.span, offset)
+        })
+        .or_else(|| {
+            let declaration = self.definition(uri, offset)?;
+            at(&declaration.uri, &|occurrence| {
+                occurrence.role == ParameterRole::Declaration
+                    && occurrence.span.start == declaration.span.start
+                    && occurrence.span.end == declaration.span.end
+            })
+        })?;
+        let (family, fixed) = self.callable_family(callable);
+        let mut locations = ParameterLocations {
+            fixed,
+            ..ParameterLocations::default()
+        };
+        for candidate in &self.parameter_occurrences {
+            let occurrence = &candidate.occurrence;
+            if occurrence.parameter != parameter
+                || !self
+                    .source_location_key(&candidate.graph, occurrence.callable)
+                    .is_some_and(|key| family.contains(&key))
+            {
+                continue;
+            }
+            // The property and every constructor that overrides it keep one name.
+            locations.fixed |= occurrence.role == ParameterRole::InheritedProperty;
+            match occurrence.role {
+                ParameterRole::Declaration | ParameterRole::InheritedProperty => {
+                    &mut locations.declarations
+                }
+                ParameterRole::Use => &mut locations.uses,
+                ParameterRole::Label => &mut locations.labels,
+            }
+            .push(IndexedLocation {
+                uri: candidate.uri.clone(),
+                span: occurrence.span,
+            });
+        }
+        locations.declarations = unique_locations(locations.declarations);
+        locations.uses = unique_locations(locations.uses);
+        locations.labels = unique_locations(locations.labels);
+        Some(locations)
+    }
+
+    /// The callables that must keep the parameter names of the one at
+    /// `callable`, and whether one of them has no source in the project.
+    fn callable_family(&self, callable: LocationKey) -> (HashSet<LocationKey>, bool) {
+        let mut relations = Vec::new();
+        for member in &self.hierarchy_members {
+            if let Some(root) = member.member.virtual_root {
+                relations.push((member.graph.as_str(), vec![member.member.declaration, root]));
+            }
+        }
+        for (graph, facts) in &self.contracts {
+            for requirement in facts
+                .interfaces
+                .iter()
+                .flat_map(|interface| &interface.requirements)
+            {
+                let origins = requirement.origins.iter().map(|origin| origin.declaration);
+                relations.push((graph, origins.collect()));
+            }
+            for implementation in facts
+                .conformances
+                .iter()
+                .flat_map(|conformance| &conformance.implementations)
+            {
+                let origins = implementation
+                    .requirement_origins
+                    .iter()
+                    .map(|origin| origin.declaration)
+                    .chain(implementation.implementation);
+                relations.push((graph, origins.collect()));
+            }
+        }
+        for (graph, obligations) in &self.composition_obligations {
+            for obligation in obligations {
+                let declarations = [obligation.origin.authored_declaration]
+                    .into_iter()
+                    .chain(obligation.implementation);
+                relations.push((graph, declarations.collect()));
+            }
+        }
+        let relations = relations
+            .into_iter()
+            .map(|(graph, declarations)| {
+                declarations
+                    .into_iter()
+                    .map(|declaration| self.source_location_key(graph, declaration.authored()))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut family = HashSet::from([callable]);
+        let mut fixed = false;
+        loop {
+            let before = family.len();
+            for relation in &relations {
+                if relation
+                    .iter()
+                    .flatten()
+                    .any(|declaration| family.contains(declaration))
+                {
+                    fixed |= relation.iter().any(Option::is_none);
+                    family.extend(relation.iter().flatten().cloned());
+                }
+            }
+            if family.len() == before {
+                return (family, fixed);
+            }
+        }
+    }
+
     fn composition_targets_at(&self, uri: &str, offset: usize) -> Vec<(&str, &MemberRenameTarget)> {
         let mut selected = Vec::new();
         let Some(document) = self.documents.get(uri) else {
@@ -1343,6 +1514,91 @@ impl OpenDocumentIndex {
             .any(|graph| self.contract_rename_requires_family_in_graph(graph, uri, offset))
     }
 
+    /// Whether something other than its declaration gives the member its name.
+    fn member_name_is_fixed(&self, graph: &str, identity: &MemberIdentity) -> bool {
+        match identity.kind {
+            MemberKind::Method => matches!(identity.name.as_str(), "__construct" | "__destruct"),
+            MemberKind::Property => {
+                let identity = self.resolved_member_identity(graph, identity);
+                self.property_is_overridden(graph, &identity)
+                    || self.property_is_required(graph, &identity)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether another property overrides this one, or this one overrides
+    /// another. Every property of such a family keeps one name.
+    fn property_is_overridden(&self, graph: &str, identity: &MemberIdentity) -> bool {
+        self.hierarchy_members.iter().any(|candidate| {
+            let member = &candidate.member;
+            candidate.graph == graph
+                && member.kind == MemberKind::Property
+                && member.name == identity.name
+                && member.is_override
+                && self
+                    .class_chain(graph, &member.owner)
+                    .contains(&&identity.owner)
+        })
+    }
+
+    /// Whether the property is an interface's requirement, or an interface
+    /// requires it of its class or of a class that inherits it.
+    fn property_is_required(&self, graph: &str, identity: &MemberIdentity) -> bool {
+        let Some(facts) = self.contracts.get(graph) else {
+            return false;
+        };
+        if facts
+            .interfaces
+            .iter()
+            .any(|interface| interface.name == identity.owner.qualified_name)
+        {
+            return true;
+        }
+        facts.conformances.iter().any(|conformance| {
+            let doriac::types::ResolvedType::Class(class) = &conformance.implementing_type else {
+                return false;
+            };
+            let required = facts.interface_specializations.iter().any(|interface| {
+                interface.specialization == conformance.interface
+                    && (interface.requirements.iter().any(|requirement| {
+                        requirement.accessor.is_some() && requirement.name == identity.name
+                    }) || identity.name == "message"
+                        && interface
+                            .ancestors
+                            .iter()
+                            .any(|ancestor| ancestor.name == "Error"))
+            });
+            // The compiler checks the message of an error itself, so `Error`
+            // lists no requirement for it.
+            let message = identity.name == "message" && conformance.interface.name == "Error";
+            (required || message)
+                && (class.name == identity.owner.qualified_name
+                    || self.member_parents.get(graph).is_some_and(|parents| {
+                        parents
+                            .keys()
+                            .filter(|child| child.qualified_name == class.name)
+                            .any(|child| self.class_chain(graph, child).contains(&&identity.owner))
+                    }))
+        })
+    }
+
+    /// The class and the classes it extends, nearest first.
+    fn class_chain<'a>(
+        &'a self,
+        graph: &str,
+        class: &'a GlobalSymbolId,
+    ) -> Vec<&'a GlobalSymbolId> {
+        let parents = self.member_parents.get(graph);
+        let mut chain = Vec::new();
+        let mut next = Some(class);
+        while let Some(class) = next.filter(|class| !chain.contains(class)) {
+            chain.push(class);
+            next = parents.and_then(|parents| parents.get(class));
+        }
+        chain
+    }
+
     fn contract_rename_requires_family_in_graph(
         &self,
         graph: &String,
@@ -1352,17 +1608,16 @@ impl OpenDocumentIndex {
         let Some(facts) = self.contracts.get(graph) else {
             return false;
         };
-        let selected = self
-            .member_occurrences
-            .iter()
-            .find(|member| {
-                member.graph == *graph
-                    && member.uri == uri
-                    && span_contains_offset(member.occurrence.span, offset)
-            })
-            .and_then(|member| member.occurrence.exact_declaration);
-        self.contract_definitions_in_graph(graph, uri, offset)
-            .is_some()
+        let member = self.member_occurrences.iter().find(|member| {
+            member.graph == *graph
+                && member.uri == uri
+                && span_contains_offset(member.occurrence.span, offset)
+        });
+        let selected = member.and_then(|member| member.occurrence.exact_declaration);
+        member.is_some_and(|member| self.member_name_is_fixed(graph, &member.occurrence.identity))
+            || self
+                .contract_definitions_in_graph(graph, uri, offset)
+                .is_some()
             || selected.is_some_and(|selected| {
                 facts
                     .interfaces
@@ -1518,6 +1773,21 @@ impl OpenDocumentIndex {
                         })
                     })
                     .collect::<Vec<_>>();
+                // The function still binds the C symbol it was named after.
+                if let Some(link) = self
+                    .implied_link_names
+                    .get(symbol)
+                    .filter(|link| link.symbol != new_name)
+                {
+                    let declaration = self.occurrences.iter().find(|occurrence| {
+                        occurrence.symbol == *symbol && occurrence.role == IndexedRole::Declaration
+                    })?;
+                    edits.push(IndexedEdit {
+                        uri: declaration.uri.clone(),
+                        span: link.insert_at,
+                        replacement: link.attribute.clone(),
+                    });
+                }
                 edits.sort_by(|left, right| {
                     (&left.uri, left.span.start, left.span.end).cmp(&(
                         &right.uri,
@@ -2463,7 +2733,7 @@ impl OpenDocumentIndex {
     }
 }
 
-fn unique_locations(mut locations: Vec<IndexedLocation>) -> Vec<IndexedLocation> {
+pub(crate) fn unique_locations(mut locations: Vec<IndexedLocation>) -> Vec<IndexedLocation> {
     locations.sort_by(|left, right| {
         (&left.uri, left.span.start, left.span.end).cmp(&(
             &right.uri,
@@ -2565,7 +2835,7 @@ fn replace_final_segment(source: &str, new_name: &str) -> String {
     )
 }
 
-fn is_identifier(name: &str) -> bool {
+pub(crate) fn is_identifier(name: &str) -> bool {
     let mut characters = name.chars();
     matches!(characters.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
         && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
@@ -2806,7 +3076,7 @@ fn compiler_known_attribute_documentation(name: &str) -> String {
     }
     match name {
         "Attribute" => "Marks a readonly, non-generic class as a typed attribute schema. Metadata only; constructors are not executed and no runtime reflection is provided.",
-        "PHPExport" => "Compiler-known bridge metadata. Bridge semantics land in Stage 41.",
+        "PHPExport" => "Marks a declaration for export to PHP. Metadata only: the bridge that exports it is not available yet.",
         _ => "Compiler-known attribute metadata.",
     }
     .to_string()

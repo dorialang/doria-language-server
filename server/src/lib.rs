@@ -43,7 +43,7 @@ use workspace_graph::{
     analyze_open_graph, analyze_project_graph, project_contains_source, GraphDocument, OpenSource,
 };
 use workspace_index::{
-    IndexedEdit, IndexedLocation, OpenDocumentIndex, SupertypeCandidate, SymbolTarget,
+    IndexedEdit, IndexedLocation, OpenDocumentIndex, ParameterLocations, SupertypeCandidate,
     TypeViewpoint,
 };
 
@@ -1678,32 +1678,27 @@ impl Server {
             .and_then(|context| context.get("includeDeclaration"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if let Some(locations) =
-            self.document_index
-                .composition_references(&uri, offset, include_declaration)
-        {
-            return self.navigation_locations(locations);
+        if let Some(parameter) = self.document_index.parameter_locations(&uri, offset) {
+            let mut locations = Vec::new();
+            for declaration in &parameter.declarations {
+                locations.extend(
+                    self.declared_references(
+                        &declaration.uri,
+                        declaration.span.start,
+                        include_declaration,
+                    )
+                    .unwrap_or_default(),
+                );
+            }
+            if include_declaration {
+                locations.extend(parameter.declarations);
+            }
+            locations.extend(parameter.uses);
+            locations.extend(parameter.labels);
+            return self.navigation_locations(workspace_index::unique_locations(locations));
         }
-        if let Some(locations) =
-            self.document_index
-                .contract_references(&uri, offset, include_declaration)
-        {
+        if let Some(locations) = self.declared_references(&uri, offset, include_declaration) {
             return self.navigation_locations(locations);
-        }
-        if let Some(target) = self.document_index.target_at(&uri, offset) {
-            return Value::Array(
-                self.document_index
-                    .references(&target, include_declaration)
-                    .into_iter()
-                    .filter_map(|location| {
-                        let target_document = self.document(&location.uri)?;
-                        Some(json!({
-                            "uri": location.uri,
-                            "range": span_to_range(&target_document.text, location.span),
-                        }))
-                    })
-                    .collect(),
-            );
         }
         Value::Array(
             document
@@ -1713,6 +1708,25 @@ impl Server {
                 .map(|span| json!({ "uri": &uri, "range": span_to_range(&document.text, span) }))
                 .collect(),
         )
+    }
+
+    /// The references of the declaration, import or member at `offset`.
+    fn declared_references(
+        &self,
+        uri: &str,
+        offset: usize,
+        include_declaration: bool,
+    ) -> Option<Vec<IndexedLocation>> {
+        self.document_index
+            .composition_references(uri, offset, include_declaration)
+            .or_else(|| {
+                self.document_index
+                    .contract_references(uri, offset, include_declaration)
+            })
+            .or_else(|| {
+                let target = self.document_index.target_at(uri, offset)?;
+                Some(self.document_index.references(&target, include_declaration))
+            })
     }
 
     fn document_symbols(&self, params: Option<&Value>) -> Value {
@@ -1844,7 +1858,12 @@ impl Server {
             });
         }
         let Some(span) = document.analysis.declaration_span_at_offset(offset) else {
-            return Value::Null;
+            return self
+                .document_index
+                .parameter_locations(&uri, offset)
+                .map_or(Value::Null, |parameter| {
+                    self.navigation_locations(parameter.declarations)
+                });
         };
         json!({
             "uri": uri,
@@ -1876,41 +1895,15 @@ impl Server {
         else {
             return Value::Null;
         };
-        match self
-            .document_index
-            .composition_rename_edits(&uri, offset, new_name)
-        {
+        if let Some(parameter) = self.document_index.parameter_locations(&uri, offset) {
+            return self
+                .parameter_rename_edits(parameter, new_name)
+                .map_or(Value::Null, |edits| self.rename_workspace_edit(edits));
+        }
+        match self.declared_rename_edits(&uri, offset, new_name) {
             Ok(Some(edits)) => return self.rename_workspace_edit(edits),
             Err(()) => return Value::Null,
             Ok(None) => {}
-        }
-        if self
-            .document_index
-            .contract_rename_requires_family(&uri, offset)
-        {
-            return Value::Null;
-        }
-        if let Some(target) = self.document_index.target_at(&uri, offset) {
-            let Some(mut edits) = self.document_index.rename(&target, new_name) else {
-                return Value::Null;
-            };
-            if matches!(target, SymbolTarget::Member(_)) {
-                if let Some(local_edits) = document
-                    .analysis
-                    .local_rename_edits_at_offset(offset, new_name)
-                {
-                    edits.extend(
-                        local_edits
-                            .into_iter()
-                            .map(|(span, replacement)| IndexedEdit {
-                                uri: uri.clone(),
-                                span,
-                                replacement,
-                            }),
-                    );
-                }
-            }
-            return self.rename_workspace_edit(edits);
         }
         let Some(edits) = document.analysis.rename_edits_at_offset(offset, new_name) else {
             return Value::Null;
@@ -1931,6 +1924,68 @@ impl Server {
             changes.insert(uri, Value::Array(edits));
             json!({ "changes": changes })
         }
+    }
+
+    /// The edits that rename a parameter wherever the project names it,
+    /// together with the property a constructor parameter declares.
+    fn parameter_rename_edits(
+        &self,
+        parameter: ParameterLocations,
+        new_name: &str,
+    ) -> Option<Vec<IndexedEdit>> {
+        let name = new_name.strip_prefix('$').unwrap_or(new_name);
+        if parameter.fixed || !workspace_index::is_identifier(name) {
+            return None;
+        }
+        let mut edits = Vec::new();
+        for declaration in &parameter.declarations {
+            edits.extend(
+                self.declared_rename_edits(&declaration.uri, declaration.span.start, name)
+                    .ok()?
+                    .unwrap_or_default(),
+            );
+        }
+        let variables = parameter.declarations.into_iter().chain(parameter.uses);
+        edits.extend(variables.map(|location| IndexedEdit {
+            uri: location.uri,
+            span: location.span,
+            replacement: format!("${name}"),
+        }));
+        edits.extend(parameter.labels.into_iter().map(|location| IndexedEdit {
+            uri: location.uri,
+            span: location.span,
+            replacement: name.to_string(),
+        }));
+        Some(edits)
+    }
+
+    /// The edits that rename the declaration, import or member at `offset`:
+    /// `None` when none is there, and an error when it cannot be renamed.
+    fn declared_rename_edits(
+        &self,
+        uri: &str,
+        offset: usize,
+        new_name: &str,
+    ) -> Result<Option<Vec<IndexedEdit>>, ()> {
+        if let Some(edits) = self
+            .document_index
+            .composition_rename_edits(uri, offset, new_name)?
+        {
+            return Ok(Some(edits));
+        }
+        if self
+            .document_index
+            .contract_rename_requires_family(uri, offset)
+        {
+            return Err(());
+        }
+        let Some(target) = self.document_index.target_at(uri, offset) else {
+            return Ok(None);
+        };
+        self.document_index
+            .rename(&target, new_name)
+            .map(Some)
+            .ok_or(())
     }
 
     fn rename_workspace_edit(&self, mut edits: Vec<IndexedEdit>) -> Value {
@@ -3517,17 +3572,18 @@ fn name_completion_list() -> Vec<Value> {
         .filter(|ty| doriac::lexer::keyword_kind(ty).is_none())
         .map(type_completion_item)
         .collect::<Vec<_>>();
-    items.push(json!({
-        "label": "Displayable",
-        "kind": 8,
-        "detail": "compiler-known Doria interface",
-        "documentation": "`interface Displayable` requires exactly `function toString(): string`. Concrete, constrained, erased, inherited, and narrowed views use the same canonical display in interpolation, echo, string-anchored concatenation, and `%s`, with no implicit string assignment or argument conversion.",
-    }));
-    items.push(json!({
-        "label": "Error",
-        "kind": 8,
-        "detail": "compiler-known Doria interface",
-        "documentation": "`interface Error` is the compiler-known checked-error contract. Nominal conformance, including through an Error subinterface, requires an externally accessible readonly stored `string $message`. Subinterfaces participate in throws coverage, ordered catches, and typed toThrow inspectors while preserving concrete Error identity.",
+    items.extend(compiler_known_types::contracts().map(|name| {
+        let kind = compiler_known_types::completion_kind(name);
+        json!({
+            "label": name,
+            "kind": kind,
+            "detail": if kind == 8 {
+                "compiler-known Doria interface"
+            } else {
+                "compiler-known Doria enum"
+            },
+            "documentation": compiler_known_types::contract_documentation(name),
+        })
     }));
     items.extend(BUILTINS.iter().copied().map(|builtin| {
         json!({
@@ -4249,6 +4305,12 @@ fn hover_at_offset_with_analysis(
             && offset < token.span.end
     })?;
     let token = &tokens[token_index];
+    if let Some(hover) = AnalysisSnapshot::namespace_part_hover(&tokens, token_index) {
+        return Some(json!({
+            "contents": { "kind": "markdown", "value": hover.markdown },
+            "range": span_to_range(text, hover.span),
+        }));
+    }
     if let Some((description, span)) = compiler_known_type_hover_at(&tokens, token_index) {
         return Some(json!({
             "contents": {
@@ -4587,13 +4649,13 @@ pub(crate) fn core_type_description(name: &str) -> Option<&'static str> {
             "`interface Displayable` requires exactly `function toString(): string`. Concrete, constrained, erased, inherited, and narrowed views use the same canonical display in interpolation, echo, string-anchored concatenation, and `%s`, with no implicit string assignment or argument conversion.",
         ),
         "List" => Some(
-            "`List<T>` is the growable, insertion-ordered sequence: `add`, `insertAt`, `removeAt`, `pop`, `get` (`?T`, `null` when the index is out of range), `contains`, `first`/`last`, and the `count`/`isEmpty` properties (decisions 0100 and 0144). An owned move type.",
+            "`List<T>` is the growable, insertion-ordered sequence: `add`, `insertAt`, `removeAt`, `pop`, `get` (`?T`, `null` when the index is out of range), `contains`, `first`/`last`, and the `count`/`isEmpty` properties. An owned move type.",
         ),
         "Dictionary" => Some(
-            "`Dictionary<K, V>` is the insertion-ordered map: `get` (`?V`), `set`, `remove` (`?V`), `containsKey`, `containsValue`, `clear`, the foreach-only `keys`/`values` projections, and `count`/`isEmpty` (decisions 0100 and 0113). Keys require `Hashable`; nullable keys do not inherit payload conformance. An owned move type.",
+            "`Dictionary<K, V>` is the insertion-ordered map: `get` (`?V`), `set`, `remove` (`?V`), `containsKey`, `containsValue`, `clear`, the foreach-only `keys`/`values` projections, and `count`/`isEmpty`. Keys require `Hashable`; nullable keys do not inherit payload conformance. An owned move type.",
         ),
         "Set" => Some(
-            "`Set<T>` is the insertion-ordered unique-element collection: `Set::from`, `add`, `remove`, `contains`, `union`/`intersect`/`difference`, and `count`/`isEmpty` (decision 0100). Elements require `Hashable`. An owned move type.",
+            "`Set<T>` is the insertion-ordered unique-element collection: `Set::from`, `add`, `remove`, `contains`, `union`/`intersect`/`difference`, and `count`/`isEmpty`. Elements require `Hashable`. An owned move type.",
         ),
         "SortedDictionary" => Some(
             "`SortedDictionary<K, V>` is a key-ordered map with the `Dictionary` member surface. Keys and the `keys`/`values` projections use ascending `Comparable<K>` order. An owned move type.",
@@ -4711,6 +4773,13 @@ fn hover_description(kind: &TokenKind) -> Option<&'static str> {
             "`echo value;` writes the displayed value. `Doria\\Std\\Io\\IoError` is an ambient checked runtime effect and does not require source `throws`.",
         ),
         TokenKind::New => Some("Constructs an instance of a class."),
+        TokenKind::For => Some(
+            "Repeats a statement block. The first part runs once before the loop, the second is the condition checked before each pass, and the third runs after each pass.",
+        ),
+        TokenKind::Break => Some("Leaves the nearest enclosing loop."),
+        TokenKind::Continue => {
+            Some("Ends this pass of the nearest enclosing loop and starts the next one.")
+        }
         TokenKind::Foreach => Some(
             "Iterates over supported collections, byte and array regions, ranges, or an Iterable/Iterator contract. Every binding requires an explicit type. User-defined iteration is value-only; built-in sequence indices and dictionary keys retain their compiler-defined roles.",
         ),
@@ -4725,7 +4794,7 @@ fn hover_description(kind: &TokenKind) -> Option<&'static str> {
             "Direct parent-implementation qualifier. Calls through `parent::` bypass virtual dispatch.",
         ),
         TokenKind::Trait => Some(
-            "Declares a trait under Decision 0134. Composition specializes its members in each using class, preserving authored origins, alias identities, and checked requirements.",
+            "Declares a trait. Composition specializes its members in each using class, preserving authored origins, alias identities, and checked requirements.",
         ),
         TokenKind::Uses => Some(
             "Composes trait members with compiler-checked substitutions, adaptations, and requirements. Selected methods, properties, and constants become members of the composing class.",
@@ -4779,6 +4848,9 @@ fn hover_description(kind: &TokenKind) -> Option<&'static str> {
             "resource" => Some("Reserved for future PHP interop; not a usable core type."),
             name => core_type_description(name),
         },
+        TokenKind::Variable(name) if name == "this" => {
+            Some("The object the method was called on.")
+        }
         TokenKind::Variable(_) => Some("Doria variable. Variables must be declared before use."),
         _ => None,
     }
@@ -5141,6 +5213,8 @@ fn send_message<W: Write>(writer: &mut W, message: &Value) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     mod foreign_functions;
+    mod hovers;
+    mod parameters;
     mod property_hooks;
 
     use std::collections::HashSet;
@@ -5810,7 +5884,7 @@ function main(): void
         let trait_text = trait_hover["contents"]["value"]
             .as_str()
             .expect("trait hover contents should be markdown");
-        assert!(trait_text.contains("Decision 0134"));
+        assert!(trait_text.contains("Declares a trait."));
         assert!(trait_text.contains("preserving authored origins, alias identities"));
     }
 

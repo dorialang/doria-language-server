@@ -3,12 +3,17 @@
 
 use std::collections::HashMap;
 
-use doriac::ast::{ForeignAggregateDecl, ForeignAggregateKind, ForeignFieldDecl};
+use doriac::ast::{ForeignAggregateDecl, ForeignAggregateKind, ForeignFieldDecl, Item, Program};
+use doriac::attributes::AttributeTarget;
 use doriac::foreign::{ForeignAggregateFacts, ForeignBinding, ForeignType, SystemCodeSource};
 use doriac::semantics::SemanticInfo;
+use doriac::source::{SourceId, Span};
 use doriac::types::ResolvedType;
 
-use super::{append_documentation, display_resolved_type, non_nullable_type, SemanticCompletion};
+use super::{
+    append_documentation, display_resolved_type, non_nullable_type, ImpliedLinkName,
+    SemanticCompletion,
+};
 
 const UNION_ACCESS: &str = "The members of a union share its storage. Reading one needs an unsafe context; writing one does not.";
 
@@ -306,3 +311,53 @@ pub(super) fn foreign_function_documentation(
 }
 
 pub(super) const C_CALLABLE_DOCUMENTATION: &str = "**C-Callable:** C can call this function. Its name used as a value is its address, a C function pointer";
+
+/// The foreign functions of `program` that bind the C symbol they are named
+/// after.
+pub(super) fn implied_link_names(
+    info: &SemanticInfo,
+    source: SourceId,
+    program: &Program,
+) -> Vec<ImpliedLinkName> {
+    let link_name = doriac::compiler_known_ffi::LINK_NAME;
+    let written = info
+        .global_symbols
+        .imports
+        .iter()
+        .find(|import| import.alias_span.source == source && import.target == link_name)
+        .map_or(link_name, |import| import.alias.as_str());
+    program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Function(function) => Some(function),
+            _ => None,
+        })
+        .filter_map(|function| {
+            let binding = info.foreign_bindings.get(&function.span)?;
+            let identity = info
+                .global_symbols
+                .declarations
+                .iter()
+                .find(|declaration| declaration.name_span == function.name_span)
+                .map(|declaration| &declaration.id);
+            let stated = info.attributes.applications.iter().any(|application| {
+                application.canonical_class_name == link_name
+                    && matches!(
+                        &application.target,
+                        AttributeTarget::GlobalDeclaration { declaration, .. }
+                            if Some(declaration) == identity
+                    )
+            });
+            (!stated).then(|| ImpliedLinkName {
+                name_span: function.name_span,
+                symbol: binding.symbol.clone(),
+                insert_at: Span {
+                    end: function.modifier_prefix_span.start,
+                    ..function.modifier_prefix_span
+                },
+                attribute: format!("#[{written}(\"{}\")] ", binding.symbol),
+            })
+        })
+        .collect()
+}

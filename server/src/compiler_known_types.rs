@@ -27,12 +27,52 @@ pub(crate) fn names() -> impl Iterator<Item = String> {
         .map(|fact| fact.source_name)
 }
 
+/// The core contracts, which every program names without an import, and what
+/// they are declared with.
+pub(crate) fn contracts() -> impl Iterator<Item = &'static str> {
+    contract_declarations().filter_map(item_name)
+}
+
+fn contract_declarations() -> impl Iterator<Item = &'static Item> {
+    doriac::compiler_known_contracts::declarations()
+        .items
+        .iter()
+}
+
+/// What a hover or a completion says about the core contract `name`.
+pub(crate) fn contract_documentation(name: &str) -> Option<String> {
+    let declaration = contract_declarations().find(|item| item_name(item) == Some(name))?;
+    let prose = contract_prose(name)?;
+    // `Error` declares nothing here: its text states what the compiler checks.
+    if name == "Error" {
+        return Some(prose.to_string());
+    }
+    let surface = declaration_surface(declaration)?;
+    Some(format!("```doria\n{surface}\n```\n\n{prose}"))
+}
+
+pub(crate) fn contract_prose(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Displayable" | "Error" => return crate::core_type_description(name),
+        "Comparable" => "Orders the values of a type. Keys of a `SortedDictionary` and elements of a `SortedSet` or a `PriorityQueue` require it.",
+        "Equatable" => "Decides whether two values are equal.",
+        "Hashable" => "Gives a value the hash it is found by. Keys of a `Dictionary` and elements of a `Set` require it. Values that are equal must have the same hash.",
+        "Cloneable" => "Makes a separate, owned copy of a value.",
+        "Iterable" => "Lets `foreach` walk a value. Each loop asks for a new `Iterator<T>`.",
+        "Iterator" => "A position in a sequence of values. `hasCurrent` reports whether there is a value at the position, `getCurrent` reads it, and `advance` moves to the next one.",
+        "Ordering" => "The result of `compare`: where the first value stands beside the second.",
+        _ => return None,
+    })
+}
+
 /// The LSP completion kind of the type `name`.
 pub(crate) fn completion_kind(name: &str) -> u32 {
     if doriac::inline_value::InlineValueKind::for_name(name).is_some() {
         return 22;
     }
-    match declaration(name) {
+    let declaration = declaration(name)
+        .or_else(|| contract_declarations().find(|item| item_name(item) == Some(name)));
+    match declaration {
         Some(Item::Enum(_)) => 13,
         Some(Item::Interface(_)) => 8,
         Some(Item::Class(_)) => 7,
@@ -213,9 +253,12 @@ fn text_before(whole: Span, end: Span) -> Option<&'static str> {
 
 /// The compiler's text at `span`, when the declaration there has one.
 fn source_text(span: Span) -> Option<&'static str> {
-    compiler_known::source(span.source)?
-        .text()
-        .get(span.start..span.end)
+    let text = if span.source == doriac::compiler_known_contracts::SOURCE_ID {
+        doriac::compiler_known_contracts::SOURCE_TEXT
+    } else {
+        compiler_known::source(span.source)?.text()
+    };
+    text.get(span.start..span.end)
         .filter(|text| !text.is_empty())
 }
 
@@ -283,7 +326,7 @@ fn foreign_type_documentation(name: &str) -> Option<&'static str> {
         ffi::ARCHITECTURE => "A processor architecture a program can be built for. `Platform::architecture` is the one this build targets.",
         ffi::SYSTEM_CODE_SOURCE => "Where a foreign function reports its error code: C's `errno`, or `GetLastError` on Windows. `#[CaptureSystemCode]` takes one.",
         ffi::LIBRARY => "Names the native library an `extern \"C\"` block binds to. The project's configuration says where each platform finds that library. A block without it binds to the platform's C runtime.",
-        ffi::LINK_NAME => "Gives the C symbol of a foreign or C-callable function whose Doria name differs from it.",
+        ffi::LINK_NAME => "Gives the C symbol of a foreign function whose Doria name differs from it.",
         ffi::VARIADIC => "Marks a foreign function that is variadic in C, with the number of parameters before the `...`. Declare one Doria function for each argument list the program calls it with.",
         ffi::CAPTURE_SYSTEM_CODE => "Saves the error code the function sets, straight after each call, where `ForeignCall::lastSystemCode` returns it.",
         ffi::NON_BLOCKING => "States that a foreign function never waits, so property hooks may call it.",

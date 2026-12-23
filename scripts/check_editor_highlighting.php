@@ -1330,9 +1330,10 @@ function check_lsp_completion_vocabulary(): void
     );
     $lspTypeList = $matches[1];
 
+    // The core contracts, Error among them, are the compiler's declarations.
     require_check(
-        str_contains($lspText, '"label": "Error"'),
-        'LSP completion is missing the compiler-known Error interface'
+        str_contains($lspText, 'compiler_known_types::contracts()'),
+        'LSP completion must take the core contracts from the compiler'
     );
 
     sort($lspSupportedTypes);

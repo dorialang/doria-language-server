@@ -2,12 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use doriac::ast::{ClassMember, FunctionDecl, Item, MemberAccess, Program};
+use doriac::ast::{ClassMember, FunctionDecl, Item, MemberAccess, Program, TypeParamDecl};
 use doriac::semantics::{ConstructorParameterSemanticRole, SemanticInfo};
 use doriac::source::Span;
 
 use super::function_signature;
-use super::source_documentation::SafetySections;
+use super::source_documentation::{SafetySections, SourceDocumentation};
 
 /// What a call shows of a free function declared in any source.
 #[derive(Debug, Clone)]
@@ -29,6 +29,7 @@ pub(crate) struct CallablePresentation {
     roles: HashMap<Span, ConstructorParameterSemanticRole>,
     unsafe_callables: HashSet<Span>,
     safety: SafetySections,
+    documentation: HashMap<Span, SourceDocumentation>,
     functions: HashMap<String, FreeFunction>,
 }
 
@@ -36,7 +37,7 @@ impl CallablePresentation {
     /// Reads `info` and the authored programs of the same compilation.
     pub(crate) fn new<'a>(
         info: &SemanticInfo,
-        programs: impl IntoIterator<Item = &'a Program>,
+        programs: impl IntoIterator<Item = (&'a Program, &'a str)>,
     ) -> Self {
         let defaults = info
             .callable_signatures
@@ -67,47 +68,37 @@ impl CallablePresentation {
             .iter()
             .map(|declaration| (declaration.name_span, declaration.qualified_name.as_str()))
             .collect::<HashMap<_, _>>();
-        for program in programs {
+        for (program, text) in programs {
             presentation.safety.add_program(program);
+            for function in authored_callables(program) {
+                presentation.add_callable(function, text);
+            }
             for item in &program.items {
-                match item {
-                    Item::Function(function) => {
-                        let name = canonical_names
-                            .get(&function.name_span)
-                            .copied()
-                            .unwrap_or(&function.name);
-                        presentation.add_function(name, function);
-                    }
-                    Item::Class(class) => presentation.add_members(&class.members),
-                    Item::Trait(declaration) => presentation.add_members(&declaration.members),
-                    Item::Interface(interface) => {
-                        for requirement in &interface.requirements {
-                            presentation.add_callable(requirement);
-                        }
-                    }
-                    _ => {}
+                if let Item::Function(function) = item {
+                    let name = canonical_names
+                        .get(&function.name_span)
+                        .copied()
+                        .unwrap_or(&function.name);
+                    presentation.add_function(name, function);
                 }
             }
         }
         presentation
     }
 
-    fn add_members(&mut self, members: &[ClassMember]) {
-        for member in members {
-            if let ClassMember::Method(method) = member {
-                self.add_callable(method);
-            }
-        }
-    }
-
-    fn add_callable(&mut self, function: &FunctionDecl) {
+    fn add_callable(&mut self, function: &FunctionDecl, text: &str) {
         if function.unsafe_span.is_some() {
             self.unsafe_callables.insert(function.span.authored());
+        }
+        if let Some(comment) = &function.documentation {
+            self.documentation.insert(
+                function.span.authored(),
+                SourceDocumentation::of(text, comment),
+            );
         }
     }
 
     fn add_function(&mut self, name: &str, function: &FunctionDecl) {
-        self.add_callable(function);
         let entry = FreeFunction {
             declaration: function.span,
             signature: function_signature(function, None, self),
@@ -150,7 +141,61 @@ impl CallablePresentation {
     }
 
     /// The free function `name`, its canonical name, from any source.
+    /// What the comment on the callable at `declaration` says, with every
+    /// obligation its callers have.
+    pub(super) fn documentation(&self, declaration: Span) -> Option<String> {
+        self.documentation
+            .get(&declaration.authored())
+            .cloned()
+            .unwrap_or_default()
+            .with_safety(self.safety(declaration))
+            .markdown()
+    }
+
     pub(super) fn function(&self, name: &str) -> Option<&FreeFunction> {
         self.functions.get(name)
     }
+}
+
+/// Every function, method and requirement `program` declares.
+pub(super) fn authored_callables(program: &Program) -> impl Iterator<Item = &FunctionDecl> {
+    program.items.iter().flat_map(|item| {
+        let (function, members, requirements): (_, &[ClassMember], &[FunctionDecl]) = match item {
+            Item::Function(function) => (Some(function), &[], &[]),
+            Item::Class(class) => (None, &class.members, &[]),
+            Item::Trait(declaration) => (None, &declaration.members, &[]),
+            Item::Interface(interface) => (None, &[], &interface.requirements),
+            _ => (None, &[], &[]),
+        };
+        function
+            .into_iter()
+            .chain(members.iter().filter_map(|member| match member {
+                ClassMember::Method(method) => Some(method),
+                _ => None,
+            }))
+            .chain(requirements)
+    })
+}
+
+/// Every declaration of `program` that takes type parameters, with the span
+/// they are in scope for.
+pub(super) fn type_parameter_scopes(
+    program: &Program,
+) -> impl Iterator<Item = (Span, &[TypeParamDecl])> {
+    program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Class(class) => Some((class.span, class.type_params.as_slice())),
+            Item::Trait(declaration) => {
+                Some((declaration.span, declaration.type_params.as_slice()))
+            }
+            Item::Interface(interface) => Some((interface.span, interface.type_params.as_slice())),
+            Item::Enum(definition) => Some((definition.span, definition.type_params.as_slice())),
+            _ => None,
+        })
+        .chain(
+            authored_callables(program)
+                .map(|function| (function.span, function.type_params.as_slice())),
+        )
 }

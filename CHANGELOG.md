@@ -6,6 +6,31 @@ This project follows the Doria toolchain CalVer.
 
 ## Unreleased
 
+- Rename changes a parameter everywhere the project names it: its declaration,
+  its uses, the labels of named arguments in other files, the property a
+  constructor parameter declares, and the same parameter of every method that
+  overrides or implements the method. It used to miss labels in other files and
+  the uses of a promoted parameter, and left programs that did not compile.
+  Find references and go to definition follow the same places.
+- Rename and find references cover names written in closure bodies, `with`
+  captures, closure parameters, `foreach` bindings, default values, constants
+  of traits, writes to a property with a `set` hook, and calls of a property
+  that holds a function. Enum payload fields rename with their named arguments.
+- The editor no longer offers to rename what something else names:
+  `__construct`, `__destruct`, the `message` of an error, a property that an
+  interface requires, and a property or constructor parameter that overrides
+  an inherited one.
+- Renaming a foreign function keeps the C function it calls. When the name was
+  also the C symbol, the editor adds `#[LinkName("...")]` with that symbol.
+- Completion after `->` lists every member of arrays, `List`, `Dictionary`,
+  `Set`, `Queue` and the other collections, with its signature and what it
+  does. Members that change a collection are offered only where the collection
+  is writable. Completion also lists the core contracts, such as `Comparable`
+  and `Iterable`.
+- Hovers describe `for`, `break`, `continue`, `$this`, type parameters, the
+  namespaces in a grouped `use`, and what each core contract is for. A method
+  called through an interface or a type parameter shows the comment written on
+  its declaration. Go to definition works on type parameters.
 - Unsafe code and foreign functions have editor help everywhere the language
   has them:
   - Hovers describe `unsafe`, `extern "C"` blocks, foreign functions, structs
@@ -53,7 +78,7 @@ This project follows the Doria toolchain CalVer.
   unhighlighted and JetBrains split it into a number and a name. An
   exponent with no digits, such as `1e`
   or `1.5e-`, is shown as invalid, as the compiler rejects it.
-- Diagnostics follow compiler 5ee202a. The editor now checks:
+- Diagnostics follow compiler e65d312. The editor now checks:
   - unsafe code and foreign functions: `unsafe`, `extern "C"` blocks,
     foreign structs and unions, C-callable functions, `Doria\Std\Ffi` and
     `declare(unsafe: "deny");` (E0785 to E0809 and E0813 to E0817);
@@ -68,6 +93,8 @@ This project follows the Doria toolchain CalVer.
     cannot walk;
   - a default on a `writable` parameter, which lends the caller's storage
     and so cannot have one (E0818);
+  - byte and array regions kept in a class property, in an enum case or in a
+    collection, and what each of them borrows;
   - float literals with exponents, and L0001 for an exponent with no
     digits.
 - Diagnostics follow compiler 8d3c019: a `writable` foreach over a readonly

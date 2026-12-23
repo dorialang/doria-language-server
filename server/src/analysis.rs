@@ -3,11 +3,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use doriac::ast::{
-    Block, ClassDecl, ClassMember, ConstructorParameterRole, ControlFlowFinally, DoWhileStmt,
-    ElseBranch, EnumDecl, Expr, ForIncrement, ForInitializer, ForeignAggregateDecl, FunctionDecl,
-    FunctionLinkage, GivenPrelude, IfStmt, Item, MatchMode, MatchOrigin, MatchPattern,
-    MemberAccess, NominalCondition, Param, Program, StaticQualifier, Stmt, TryStmt, VarDecl,
-    WhenExpression, WhileStmt,
+    Block, ClassDecl, ClassMember, ClosureBody, ClosureExpression, ConstructorParameterRole,
+    ControlFlowFinally, DoWhileStmt, ElseBranch, EnumDecl, Expr, ForIncrement, ForInitializer,
+    ForeignAggregateDecl, FunctionDecl, FunctionLinkage, GivenPrelude, IfStmt, Item, MatchMode,
+    MatchOrigin, MatchPattern, MemberAccess, NominalCondition, Param, Program, StaticQualifier,
+    Stmt, TryStmt, VarDecl, WhenExpression, WhileStmt,
 };
 use doriac::attributes::{
     AttributeApplication, AttributeClassIdentity, AttributeClassSchema, AttributeSemanticInfo,
@@ -47,6 +47,7 @@ use doriac::types::{
 };
 
 mod callable_presentation;
+mod collection_members;
 mod foreign_declarations;
 mod intrinsic_members;
 mod property_hooks;
@@ -436,6 +437,8 @@ pub(crate) struct AnalysisSnapshot {
     missing_callables: Vec<MissingCallable>,
     class_declarations: Vec<ClassDeclaration>,
     member_occurrences: Vec<MemberOccurrence>,
+    parameter_occurrences: Vec<ParameterOccurrence>,
+    implied_link_names: Vec<ImpliedLinkName>,
     member_parents: Vec<MemberParent>,
     hierarchy_classes: Vec<HierarchyClass>,
     hierarchy_members: Vec<HierarchyMember>,
@@ -469,6 +472,35 @@ pub(crate) struct MemberIdentity {
     pub(crate) owner: GlobalSymbolId,
     pub(crate) name: String,
     pub(crate) kind: MemberKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParameterOccurrence {
+    /// The declaration of the callable, and the parameter's place in it.
+    pub(crate) callable: Span,
+    pub(crate) parameter: usize,
+    pub(crate) span: Span,
+    pub(crate) role: ParameterRole,
+}
+
+/// A foreign function whose name is also the C symbol it binds, and the
+/// attribute that keeps the symbol when the name changes.
+#[derive(Debug, Clone)]
+pub(crate) struct ImpliedLinkName {
+    pub(crate) name_span: Span,
+    pub(crate) symbol: String,
+    pub(crate) insert_at: Span,
+    pub(crate) attribute: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParameterRole {
+    Declaration,
+    /// A constructor parameter that names a property its class inherits.
+    InheritedProperty,
+    Use,
+    /// The name before the `:` of a named argument.
+    Label,
 }
 
 #[derive(Debug, Clone)]
@@ -551,6 +583,8 @@ struct Symbol {
     local_name: Option<String>,
     parameter_names: Vec<String>,
     parameter_symbols: Vec<Option<usize>>,
+    /// The authored callable this symbol names, in any source.
+    callable: Option<Span>,
     /// What a caller must uphold, for a callable that states it.
     safety: Option<String>,
     kind: SymbolKind,
@@ -908,7 +942,10 @@ impl AnalysisSnapshot {
             &tokens,
             SourceId::default(),
             Some(&analysis.info),
-            Arc::new(CallablePresentation::new(&analysis.info, [&program])),
+            Arc::new(CallablePresentation::new(
+                &analysis.info,
+                [(&program, text)],
+            )),
             analysis.diagnostics,
         )
         .build(&program);
@@ -1023,6 +1060,14 @@ impl AnalysisSnapshot {
 
     pub(crate) fn source_semantic_context(&self) -> Option<&SourceSemanticContext> {
         self.source_semantic_context.as_ref()
+    }
+
+    pub(crate) fn implied_link_names(&self) -> &[ImpliedLinkName] {
+        &self.implied_link_names
+    }
+
+    pub(crate) fn parameter_occurrences(&self) -> &[ParameterOccurrence] {
+        &self.parameter_occurrences
     }
 
     pub(crate) fn member_occurrences(&self) -> &[MemberOccurrence] {
@@ -1316,6 +1361,57 @@ impl AnalysisSnapshot {
         Some(SemanticHover::new(
             namespace.name.span,
             format!("Namespace `{}`", namespace.name.canonical()),
+        ))
+    }
+
+    /// The namespace a qualified name reaches at `tokens[index]`, a part of the
+    /// name before its last one.
+    pub(crate) fn namespace_part_hover(tokens: &[Token], index: usize) -> Option<SemanticHover> {
+        let identifier = |index: usize| match &tokens.get(index)?.kind {
+            TokenKind::Identifier(name) => Some(name.as_str()),
+            _ => None,
+        };
+        let separator = |index: usize| {
+            tokens
+                .get(index)
+                .is_some_and(|token| token.kind == TokenKind::Backslash)
+        };
+        let part = identifier(index)?;
+        if !separator(index + 1) {
+            return None;
+        }
+        let mut parts = vec![part];
+        let mut first = index;
+        while first >= 2 && separator(first - 1) {
+            first -= 2;
+            parts.push(identifier(first)?);
+        }
+        // Inside `use A\\{B\\C, D}` a path continues the one before the brace.
+        let group = tokens[..first]
+            .iter()
+            .rposition(|token| {
+                !matches!(
+                    token.kind,
+                    TokenKind::Identifier(_)
+                        | TokenKind::Backslash
+                        | TokenKind::Comma
+                        | TokenKind::As
+                )
+            })
+            .filter(|open| {
+                tokens[*open].kind == TokenKind::LeftBrace && *open > 0 && separator(*open - 1)
+            });
+        if let Some(open) = group {
+            let mut before = open;
+            while before >= 2 && separator(before - 1) {
+                before -= 2;
+                parts.push(identifier(before)?);
+            }
+        }
+        parts.reverse();
+        Some(SemanticHover::new(
+            tokens[index].span,
+            format!("Namespace `{}`", parts.join("\\")),
         ))
     }
 
@@ -1617,20 +1713,21 @@ impl AnalysisSnapshot {
         ) {
             return completions;
         }
-        if let Some(completions) = list_algorithm_completions(receiver) {
-            return completions;
-        }
         if matches!(receiver, ResolvedType::String) {
             return string_property_completions();
         }
         if let Some(fields) = self.foreign_aggregates.field_completions(receiver) {
             return fields;
         }
-        let intrinsics = intrinsic_members::instance_completions(
+        let mut intrinsics = intrinsic_members::instance_completions(
             receiver,
             context.writable_payload_access,
             &self.foreign_aggregates,
         );
+        intrinsics.extend(collection_members::completions(
+            receiver,
+            context.writable_payload_access,
+        ));
         let ResolvedType::SharedHandle(kind, payload) = receiver else {
             return intrinsics;
         };
@@ -2208,25 +2305,6 @@ impl AnalysisSnapshot {
         self.rename_edits_for_symbol(symbol, new_name)
     }
 
-    pub(crate) fn local_rename_edits_at_offset(
-        &self,
-        offset: usize,
-        new_name: &str,
-    ) -> Option<Vec<(Span, String)>> {
-        let symbol = self
-            .occurrences
-            .iter()
-            .filter(|occurrence| span_contains(occurrence.span, offset))
-            .filter(|occurrence| {
-                self.symbols
-                    .get(occurrence.symbol)
-                    .is_some_and(|symbol| symbol.local_name.is_some())
-            })
-            .min_by_key(|occurrence| occurrence.span.end.saturating_sub(occurrence.span.start))?
-            .symbol;
-        self.rename_edits_for_symbol(symbol, new_name)
-    }
-
     fn rename_edits_for_symbol(
         &self,
         symbol: usize,
@@ -2234,6 +2312,10 @@ impl AnalysisSnapshot {
     ) -> Option<Vec<(Span, String)>> {
         let kind = self.symbols.get(symbol)?.kind;
         if matches!(kind, SymbolKind::Keyword | SymbolKind::TypeParameter) {
+            return None;
+        }
+        // A property's uses can be in any file, so the project index renames it.
+        if kind == SymbolKind::Variable && self.symbols[symbol].local_name.is_none() {
             return None;
         }
         // A name with no declaration here belongs to the compiler or to
@@ -2594,6 +2676,8 @@ struct SnapshotBuilder<'a> {
     local_visibilities: Vec<LocalVisibility>,
     call_signatures: Vec<CallSignatureContext>,
     pending_named_argument_references: Vec<PendingNamedArgumentReference>,
+    /// The callable and place of each parameter that is a local symbol.
+    parameter_bindings: HashMap<usize, (Span, usize)>,
     semantic_hovers: Vec<SemanticHover>,
     attribute_semantic_tokens: Vec<(Span, u32)>,
     assertion_semantic_tokens: Vec<SemanticTokenSpan>,
@@ -2604,6 +2688,8 @@ struct SnapshotBuilder<'a> {
     attribute_parameter_occurrences: Vec<AttributeParameterOccurrence>,
     missing_callables: Vec<MissingCallable>,
     member_occurrences: Vec<MemberOccurrence>,
+    parameter_occurrences: Vec<ParameterOccurrence>,
+    implied_link_names: Vec<ImpliedLinkName>,
     member_parents: Vec<MemberParent>,
     hierarchy_classes: Vec<HierarchyClass>,
     hierarchy_members: Vec<HierarchyMember>,
@@ -2683,6 +2769,9 @@ impl<'a> SnapshotBuilder<'a> {
             attribute_parameter_occurrences: Vec::new(),
             missing_callables: Vec::new(),
             member_occurrences: Vec::new(),
+            parameter_occurrences: Vec::new(),
+            implied_link_names: Vec::new(),
+            parameter_bindings: HashMap::new(),
             member_parents: Vec::new(),
             hierarchy_classes: Vec::new(),
             hierarchy_members: Vec::new(),
@@ -2712,9 +2801,13 @@ impl<'a> SnapshotBuilder<'a> {
         self.collect_semantic_only_declarations();
         self.collect_references(program);
         self.collect_resolved_type_references();
-        self.collect_condition_subject_references();
+        self.collect_type_parameters(program);
         self.collect_composed_references();
         self.resolve_named_argument_references();
+        self.collect_parameter_occurrences(program);
+        self.implied_link_names = self.semantic_info.map_or_else(Vec::new, |info| {
+            foreign_declarations::implied_link_names(info, self.source_id, program)
+        });
         self.collect_attribute_facts(program);
         self.collect_semantic_hovers();
         let attribute_info = self
@@ -2830,6 +2923,8 @@ impl<'a> SnapshotBuilder<'a> {
             missing_callables: self.missing_callables,
             class_declarations,
             member_occurrences: self.member_occurrences,
+            parameter_occurrences: self.parameter_occurrences,
+            implied_link_names: self.implied_link_names,
             member_parents: self.member_parents,
             hierarchy_classes: self.hierarchy_classes,
             hierarchy_members: self.hierarchy_members,
@@ -3613,6 +3708,7 @@ impl<'a> SnapshotBuilder<'a> {
                 ),
                 Some(
                     crate::hover_description(&TokenKind::Identifier(interface.name.clone()))
+                        .or_else(|| crate::compiler_known_types::contract_prose(&interface.name))
                         .unwrap_or(
                             "Nominal interface contract supplied by compiler semantic analysis.",
                         )
@@ -3648,6 +3744,7 @@ impl<'a> SnapshotBuilder<'a> {
                     .iter()
                     .map(|field| field.name.clone())
                     .collect();
+                self.symbols[case_symbol].callable = Some(case.declaration);
                 self.enum_cases
                     .insert((name.clone(), case.name.clone()), case_symbol);
                 completions.push(SemanticCompletion {
@@ -3845,6 +3942,7 @@ impl<'a> SnapshotBuilder<'a> {
                 .iter()
                 .map(|field| field.name.clone())
                 .collect();
+            self.symbols[case_symbol].callable = Some(case.span);
             self.enum_cases
                 .insert((declaration.name.clone(), case.name.clone()), case_symbol);
             self.record_member_occurrence(
@@ -3862,9 +3960,17 @@ impl<'a> SnapshotBuilder<'a> {
             });
 
             if let Some(semantic_case) = semantic_case {
-                for (field, semantic_field) in case.payload.iter().zip(&semantic_case.payload) {
+                for (index, (field, semantic_field)) in
+                    case.payload.iter().zip(&semantic_case.payload).enumerate()
+                {
                     let field_span = find_variable_span(self.tokens, field.span, &field.name)
                         .unwrap_or(field.span);
+                    self.parameter_occurrences.push(ParameterOccurrence {
+                        callable: case.span,
+                        parameter: index,
+                        span: field_span,
+                        role: ParameterRole::Declaration,
+                    });
                     self.add_declaration_symbol(
                         field_span,
                         format!(
@@ -3897,41 +4003,61 @@ impl<'a> SnapshotBuilder<'a> {
         }
     }
 
-    fn collect_condition_subject_references(&mut self) {
-        let Some(info) = self.semantic_info else {
-            return;
-        };
-        let mut conditions = info.contracts.conditions.values().collect::<Vec<_>>();
-        conditions.sort_by_key(|condition| condition.clause.start);
-        let mut symbols = HashMap::new();
-        let mut references = HashSet::new();
-        for condition in conditions {
-            for obligation in &condition.obligations {
-                let parameter = &obligation.subject;
-                if obligation.subject_span.source != self.source_id
-                    || parameter.declaration.source != self.source_id
-                {
+    /// Records where each type parameter is declared and where its declaration
+    /// uses it.
+    fn collect_type_parameters(&mut self, program: &Program) {
+        let named = self
+            .occurrences
+            .iter()
+            .map(|occurrence| occurrence.span)
+            .chain(
+                self.semantic_info
+                    .into_iter()
+                    .flat_map(|info| &info.global_symbols.references)
+                    .filter(|reference| reference.source_span.source == self.source_id)
+                    .map(|reference| reference.source_span),
+            )
+            .map(|span| span.start)
+            .collect::<HashSet<_>>();
+        for (scope, parameters) in callable_presentation::type_parameter_scopes(program) {
+            for parameter in parameters {
+                let Some(selection) =
+                    find_identifier_span(self.tokens, parameter.span, &parameter.name)
+                else {
                     continue;
-                }
-                let symbol = if let Some(symbol) = symbols.get(&parameter.declaration) {
-                    *symbol
-                } else {
-                    let Some(selection) =
-                        find_identifier_span(self.tokens, parameter.declaration, &parameter.name)
-                    else {
-                        continue;
-                    };
-                    let symbol = self.add_declaration_symbol(
-                        selection,
-                        format!("type parameter {}", parameter.name),
-                        Some("Lexical type parameter selected by the compiler for this declaration condition. This predicate does not establish an active member or conformance witness.".to_string()),
-                        SymbolKind::TypeParameter,
-                    );
-                    symbols.insert(parameter.declaration, symbol);
-                    symbol
                 };
-                if references.insert(obligation.subject_span) {
-                    self.record_reference(obligation.subject_span, symbol);
+                let mut documentation =
+                    "Stands for the type each use of this declaration chooses.".to_string();
+                if !parameter.constraints.is_empty() {
+                    documentation.push_str(
+                        " A value of it has the members of the contracts after `implements`.",
+                    );
+                }
+                let symbol = self.add_declaration_symbol(
+                    selection,
+                    format!(
+                        "type parameter {}",
+                        &self.text[parameter.span.start..parameter.span.end]
+                    ),
+                    Some(documentation),
+                    SymbolKind::TypeParameter,
+                );
+                let uses = self
+                    .tokens
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, token)| {
+                        token.span.start >= scope.start
+                            && token.span.end <= scope.end
+                            && token.span.start != selection.start
+                            && identifier_is(token, &parameter.name)
+                            && !named.contains(&token.span.start)
+                            && names_a_type(self.tokens, *index)
+                    })
+                    .map(|(_, token)| token.span)
+                    .collect::<Vec<_>>();
+                for span in uses {
+                    self.record_reference(span, symbol);
                 }
             }
         }
@@ -4100,8 +4226,8 @@ impl<'a> SnapshotBuilder<'a> {
                             access: property.access,
                             is_static: property.is_static,
                             writable_receiver: false,
-                            is_open: false,
-                            is_override: false,
+                            is_open: property.open_span.is_some(),
+                            is_override: property.override_span.is_some(),
                             virtual_root: None,
                             overridden_declaration: None,
                             override_stub: None,
@@ -4555,6 +4681,7 @@ impl<'a> SnapshotBuilder<'a> {
             local_name: None,
             parameter_names: Vec::new(),
             parameter_symbols: Vec::new(),
+            callable: None,
             safety: None,
             kind,
         });
@@ -4592,6 +4719,7 @@ impl<'a> SnapshotBuilder<'a> {
             local_name: None,
             parameter_names: Vec::new(),
             parameter_symbols: Vec::new(),
+            callable: None,
             safety: None,
             kind,
         });
@@ -4766,6 +4894,7 @@ impl<'a> SnapshotBuilder<'a> {
             .map(|parameter| parameter.name.clone())
             .collect();
         self.symbols[symbol].parameter_symbols = vec![None; function.params.len()];
+        self.symbols[symbol].callable = Some(function.span);
         self.symbols[symbol].safety = self
             .presentation
             .safety(function.span)
@@ -4913,6 +5042,7 @@ impl<'a> SnapshotBuilder<'a> {
                     SymbolKind::Plain,
                 );
                 self.symbols[symbol].parameter_names = parameter_names;
+                self.symbols[symbol].callable = Some(*declaration);
                 self.symbols[symbol].safety = self
                     .presentation
                     .safety(*declaration)
@@ -5006,6 +5136,7 @@ impl<'a> SnapshotBuilder<'a> {
         self.symbols[symbol]
             .parameter_names
             .clone_from(&function.parameter_names);
+        self.symbols[symbol].callable = Some(function.declaration);
         self.symbols[symbol].safety = presentation
             .safety(function.declaration)
             .map(ToString::to_string);
@@ -5086,6 +5217,7 @@ impl<'a> SnapshotBuilder<'a> {
                 let symbol =
                     self.add_metadata_symbol(completion.detail.clone(), None, SymbolKind::Plain);
                 self.symbols[symbol].parameter_names = parameter_names;
+                self.symbols[symbol].callable = Some(member.declaration);
                 symbol
             });
         let mut documentation = self.symbols[symbol].documentation.clone();
@@ -5138,9 +5270,26 @@ impl<'a> SnapshotBuilder<'a> {
         let Some(info) = self.semantic_info else {
             return false;
         };
-        if info.expression_type(access_span).is_none() {
+        // A write through a `set` hook has no value to give a type to.
+        if info.expression_type(access_span).is_none()
+            && !info.property_accessor_calls.contains_key(&access_span)
+        {
             return false;
         }
+        self.record_checked_class_value_reference(receiver, name, access_span, member_span)
+    }
+
+    /// Records a use that the compiler resolved to a member holding a value.
+    fn record_checked_class_value_reference(
+        &mut self,
+        receiver: &ClassType<ResolvedType>,
+        name: &str,
+        access_span: Span,
+        member_span: Span,
+    ) -> bool {
+        let Some(info) = self.semantic_info else {
+            return false;
+        };
         let Some(member) = info
             .class_member_surface(receiver)
             .filter(|surface| surface.valid)
@@ -5265,6 +5414,9 @@ impl<'a> SnapshotBuilder<'a> {
                                 self.visit_expr(initializer, Some(&trait_decl.name), None);
                             }
                         }
+                        if let ClassMember::Constant(constant) = member {
+                            self.visit_expr(&constant.initializer, Some(&trait_decl.name), None);
+                        }
                     }
                 }
                 Item::Interface(interface) => {
@@ -5375,6 +5527,13 @@ impl<'a> SnapshotBuilder<'a> {
                 }
             }
         }
+        for default in function
+            .params
+            .iter()
+            .filter_map(|parameter| parameter.default.as_ref())
+        {
+            self.visit_expr(default, current_class, parent_class);
+        }
         self.push_local_scope(block.span().end);
         if let Some(throws) = &function.throws {
             self.add_reference_symbol(
@@ -5391,6 +5550,8 @@ impl<'a> SnapshotBuilder<'a> {
         for (index, parameter) in function.params.iter().enumerate() {
             let parameter_symbol =
                 self.declare_parameter(parameter, block.span().start, current_class);
+            self.parameter_bindings
+                .insert(parameter_symbol, (function.span, index));
             if let Some(callable) = callable {
                 if let Some(slot) = self.symbols[callable].parameter_symbols.get_mut(index) {
                     *slot = Some(parameter_symbol);
@@ -5503,7 +5664,21 @@ impl<'a> SnapshotBuilder<'a> {
             }
             Stmt::Foreach(foreach) => {
                 self.visit_expr(&foreach.iterable, current_class, parent_class);
+                self.push_local_scope(foreach.body.span.end);
+                for binding in foreach.first_binding.iter().chain([&foreach.value_binding]) {
+                    // The language requires the type; without one there is
+                    // nothing certain to say about the binding.
+                    let Some(ty) = &binding.ty else { continue };
+                    let access = if binding.writable { "writable " } else { "" };
+                    self.declare_local_binding(
+                        &binding.name,
+                        binding.name_span,
+                        format!("{access}{ty} ${}", binding.name),
+                        foreach.body.span.start,
+                    );
+                }
                 self.visit_block(&foreach.body, current_class, parent_class);
+                self.pop_local_scope();
             }
             Stmt::Block(block) => self.visit_block(block, current_class, parent_class),
             Stmt::Unsafe(statement) => {
@@ -5517,7 +5692,7 @@ impl<'a> SnapshotBuilder<'a> {
                 self.visit_expr(expr, current_class, parent_class);
                 self.statement_expression_span = previous;
             }
-            _ => {}
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 
@@ -5807,6 +5982,18 @@ impl<'a> SnapshotBuilder<'a> {
     fn resolve_named_argument_references(&mut self) {
         let references = std::mem::take(&mut self.pending_named_argument_references);
         for reference in references {
+            if let Some(callable) = self
+                .symbols
+                .get(reference.callable)
+                .and_then(|callable| callable.callable)
+            {
+                self.parameter_occurrences.push(ParameterOccurrence {
+                    callable,
+                    parameter: reference.parameter,
+                    span: reference.span,
+                    role: ParameterRole::Label,
+                });
+            }
             let Some(symbol) = self
                 .symbols
                 .get(reference.callable)
@@ -5820,6 +6007,48 @@ impl<'a> SnapshotBuilder<'a> {
                 span: reference.span,
                 symbol,
                 role: OccurrenceRole::NamedArgument,
+            });
+        }
+    }
+
+    /// Collects where each parameter is declared and used in this file. A
+    /// requirement or a foreign function declares parameters without a body.
+    fn collect_parameter_occurrences(&mut self, program: &Program) {
+        for function in callable_presentation::authored_callables(program) {
+            self.parameter_occurrences
+                .extend(
+                    function
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(index, parameter)| ParameterOccurrence {
+                            callable: function.span,
+                            parameter: index,
+                            span: parameter.name_span,
+                            role: match parameter.constructor_role {
+                                ConstructorParameterRole::InheritedPropertyOverride { .. } => {
+                                    ParameterRole::InheritedProperty
+                                }
+                                _ => ParameterRole::Declaration,
+                            },
+                        }),
+                );
+        }
+        for occurrence in &self.occurrences {
+            let Some((callable, parameter)) = self.parameter_bindings.get(&occurrence.symbol)
+            else {
+                continue;
+            };
+            let role = match occurrence.role {
+                OccurrenceRole::Declaration => ParameterRole::Declaration,
+                OccurrenceRole::Reference => ParameterRole::Use,
+                OccurrenceRole::NamedArgument => continue,
+            };
+            self.parameter_occurrences.push(ParameterOccurrence {
+                callable: *callable,
+                parameter: *parameter,
+                span: occurrence.span,
+                role,
             });
         }
     }
@@ -5899,7 +6128,7 @@ impl<'a> SnapshotBuilder<'a> {
                         .and_then(member_receiver_class_type)
                         .cloned();
                     if let Some(receiver) = receiver {
-                        self.record_class_value_reference(
+                        self.record_checked_class_value_reference(
                             &receiver,
                             method,
                             callee_span,
@@ -6234,10 +6463,10 @@ impl<'a> SnapshotBuilder<'a> {
                         return;
                     }
                     let class_name = class.name.as_str();
-                    if self
-                        .semantic_info
-                        .is_some_and(|info| info.expression_type(*span).is_some())
-                    {
+                    if self.semantic_info.is_some_and(|info| {
+                        info.expression_type(*span).is_some()
+                            || info.property_accessor_calls.contains_key(span)
+                    }) {
                         self.record_member_occurrence(
                             class_name,
                             property,
@@ -6309,7 +6538,10 @@ impl<'a> SnapshotBuilder<'a> {
                     )
                     .filter(|member| member.kind == IntrinsicMemberKind::Property)
                     .map(|member| member.documentation)
-                    .or_else(|| collection_property(receiver, property));
+                    .or_else(|| {
+                        collection_members::property(receiver, property)
+                            .map(|member| member.documentation)
+                    });
                     if let Some(documentation) = documentation {
                         let return_type = self
                             .semantic_info
@@ -6548,10 +6780,20 @@ impl<'a> SnapshotBuilder<'a> {
                 }
             }
             Expr::When(when) => self.visit_when_expression(when, current_class, parent_class),
-            // IDE analysis is best-effort across compiler feature branches. New
-            // expression forms remain diagnostic-safe until their symbol-bearing
-            // children need explicit traversal here.
-            _ => {}
+            Expr::Closure(closure) => self.visit_closure(closure, current_class, parent_class),
+            Expr::ArrayRepeat { value, count, .. } => {
+                self.visit_expr(value, current_class, parent_class);
+                self.visit_expr(count, current_class, parent_class);
+            }
+            // Listed, so a new form cannot be left out: a name inside it would
+            // be missed by rename.
+            Expr::This { .. }
+            | Expr::Identifier { .. }
+            | Expr::String { .. }
+            | Expr::Int { .. }
+            | Expr::Float { .. }
+            | Expr::Bool { .. }
+            | Expr::Null { .. } => {}
         }
     }
 
@@ -6683,6 +6925,47 @@ impl<'a> SnapshotBuilder<'a> {
                 behavioral_test_hover(kind, &test.display_name, source_context),
             ));
         }
+    }
+
+    fn visit_closure(
+        &mut self,
+        closure: &ClosureExpression,
+        current_class: Option<&str>,
+        parent_class: Option<&str>,
+    ) {
+        // A capture keeps the name of the binding it takes, so it and its uses
+        // in the body are uses of that binding.
+        for capture in closure
+            .captures
+            .iter()
+            .flat_map(|captures| &captures.captures)
+        {
+            if let Some(symbol) = self.resolve_local(&capture.name) {
+                self.record_reference(capture.name_span, symbol);
+            }
+        }
+        let body = match &closure.body {
+            ClosureBody::Expression { expression, .. } => expression.span(),
+            ClosureBody::Block(block) => block.span,
+        };
+        self.push_local_scope(body.end);
+        for parameter in &closure.parameters {
+            let access = if parameter.writable { "writable " } else { "" };
+            let ownership = if parameter.take { "take " } else { "" };
+            self.declare_local_binding(
+                &parameter.name,
+                parameter.name_span,
+                format!("{access}{ownership}{} ${}", parameter.ty, parameter.name),
+                body.start,
+            );
+        }
+        match &closure.body {
+            ClosureBody::Expression { expression, .. } => {
+                self.visit_expr(expression, current_class, parent_class);
+            }
+            ClosureBody::Block(block) => self.visit_block(block, current_class, parent_class),
+        }
+        self.pop_local_scope();
     }
 
     fn visit_when_expression(
@@ -7505,19 +7788,16 @@ fn interface_requirement_documentation(
     requirement: &RequirementFacts,
     presentation: &CallablePresentation,
 ) -> String {
-    let mut documentation = "Declared requirement. Erased calls use this contract, not implementation-only defaults. Checked dispatch preserves automatic I/O and TestAssertion transport without adding authored throws.".to_string();
-    documentation.push_str(&callable_return_documentation(
-        &requirement.signature,
-        requirement.return_borrow,
-    ));
-    for origin in &requirement.origins {
-        if let Some(safety) = presentation.safety(origin.declaration) {
-            documentation.push_str("\n\n");
-            documentation.push_str(&source_documentation::safety_section(safety));
-            break;
-        }
-    }
-    documentation
+    let mut sections = Vec::new();
+    sections.extend(
+        requirement
+            .origins
+            .iter()
+            .find_map(|origin| presentation.documentation(origin.declaration)),
+    );
+    sections.push("Declared requirement. Erased calls use this contract, not implementation-only defaults. Checked dispatch preserves automatic I/O and TestAssertion transport without adding authored throws.".to_string());
+    sections.join("\n\n")
+        + &callable_return_documentation(&requirement.signature, requirement.return_borrow)
 }
 
 const PENDING_REQUEST_DOCUMENTATION: &str = "**Lifetime:** Call-Scoped Request View\n\nBorrowed group-slot view. It cannot be constructed, consumed, retained, or escape its preparation/completion call.";
@@ -7799,8 +8079,10 @@ fn compiler_known_method_hover(
 ) -> Option<CompilerKnownMethodHover> {
     let receiver_type = non_nullable_type(receiver);
     let (parameters, fallback_return, documentation) =
-        shared_ownership_method(receiver_type, method)
-            .or_else(|| collection_method(receiver_type, method))?;
+        shared_ownership_method(receiver_type, method).or_else(|| {
+            let member = collection_members::method(receiver_type, method)?;
+            Some((member.parameters?, member.result?, member.documentation))
+        })?;
     let return_type = resolved_return
         .filter(|ty| !matches!(ty, ResolvedType::Unsupported))
         .map(display_resolved_type)
@@ -7867,241 +8149,6 @@ fn shared_ownership_method(
         _ => return None,
     };
     Some((String::new(), return_type, documentation))
-}
-
-fn collection_method(
-    receiver: &ResolvedType,
-    method: &str,
-) -> Option<(String, String, &'static str)> {
-    let collection = match receiver {
-        ResolvedType::SharedHandle(kind, payload) if kind.is_access() => payload.as_ref(),
-        receiver => receiver,
-    };
-    let (parameters, return_type, documentation) = match (collection, method) {
-        (ResolvedType::List(value), "add") => (
-            format!("{} $value", display_resolved_type(value)),
-            "void".to_string(),
-            "Appends a value to this writable list.",
-        ),
-        (ResolvedType::List(value), "insertAt") => (
-            format!("int $index, {} $value", display_resolved_type(value)),
-            "void".to_string(),
-            "Inserts a value at the given index in this writable list.",
-        ),
-        (ResolvedType::List(value), "removeAt") => (
-            "int $index".to_string(),
-            display_resolved_type(value),
-            "Removes and returns the value at the given index.",
-        ),
-        (ResolvedType::List(value), "pop") => (
-            String::new(),
-            display_nullable_resolved_type(value),
-            "Removes and returns the final value, or `null` when the list is empty.",
-        ),
-        (ResolvedType::List(value), "get") => (
-            "int $index".to_string(),
-            display_nullable_resolved_type(value),
-            "Returns the value at the given index, or `null` when the index is out of range. `$list[$index]` panics instead.",
-        ),
-        (ResolvedType::TypedArray(value), "get") => (
-            "int $index".to_string(),
-            display_nullable_resolved_type(value),
-            "Returns the value at the given index, or `null` when the index is out of range. `$array[$index]` panics instead.",
-        ),
-        (ResolvedType::List(value), "contains") => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Reports whether this list contains an equal value.",
-        ),
-        (ResolvedType::List(value), "indexOf") => (
-            format!("{} $value", display_resolved_type(value)),
-            "?int".to_string(),
-            "Returns the first equal position, or `null` when the value is absent.",
-        ),
-        (ResolvedType::List(value), "remove") => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Removes the first equal value from this writable list and reports whether it changed.",
-        ),
-        (ResolvedType::TypedArray(value), "contains") => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Reports whether this array contains an equal value.",
-        ),
-        (ResolvedType::PriorityQueue(value), "contains") => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Reports whether this queue contains an equal value.",
-        ),
-        (ResolvedType::Deque(value), "contains") => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Reports whether this deque contains an equal value.",
-        ),
-        (
-            ResolvedType::Dictionary(key, value) | ResolvedType::SortedDictionary(key, value),
-            "set",
-        ) => (
-            format!(
-                "{} $key, {} $value",
-                display_resolved_type(key),
-                display_resolved_type(value)
-            ),
-            "void".to_string(),
-            "Stores a value for the key in this writable dictionary.",
-        ),
-        (
-            ResolvedType::Dictionary(key, value) | ResolvedType::SortedDictionary(key, value),
-            "get",
-        ) => (
-            format!("{} $key", display_resolved_type(key)),
-            display_nullable_resolved_type(value),
-            "Returns the value for the key, or `null` when the key is absent.",
-        ),
-        (
-            ResolvedType::Dictionary(key, _) | ResolvedType::SortedDictionary(key, _),
-            "containsKey",
-        ) => (
-            format!("{} $key", display_resolved_type(key)),
-            "bool".to_string(),
-            "Reports whether this dictionary contains the key.",
-        ),
-        (
-            ResolvedType::Dictionary(_, value) | ResolvedType::SortedDictionary(_, value),
-            "containsValue",
-        ) => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Reports whether this dictionary contains an equal value.",
-        ),
-        (
-            ResolvedType::Dictionary(key, value) | ResolvedType::SortedDictionary(key, value),
-            "remove",
-        ) => (
-            format!("{} $key", display_resolved_type(key)),
-            display_nullable_resolved_type(value),
-            "Removes and returns the value for the key, or `null` when the key is absent.",
-        ),
-        (ResolvedType::Set(value) | ResolvedType::SortedSet(value), "add") => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Adds a value and reports whether the set changed.",
-        ),
-        (ResolvedType::Set(value) | ResolvedType::SortedSet(value), "remove") => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Removes a value and reports whether the set changed.",
-        ),
-        (ResolvedType::Set(value) | ResolvedType::SortedSet(value), "contains") => (
-            format!("{} $value", display_resolved_type(value)),
-            "bool".to_string(),
-            "Reports whether this set contains the value.",
-        ),
-        (ResolvedType::Set(value), method @ ("union" | "intersect" | "difference")) => (
-            format!("Set<{}> $other", display_resolved_type(value)),
-            format!("Set<{}>", display_resolved_type(value)),
-            match method {
-                "union" => "Returns a set containing values from either set.",
-                "intersect" => "Returns a set containing values present in both sets.",
-                "difference" => "Returns a set containing values absent from the other set.",
-                _ => unreachable!(),
-            },
-        ),
-        (ResolvedType::SortedSet(value), method @ ("union" | "intersect" | "difference")) => (
-            format!("SortedSet<{}> $other", display_resolved_type(value)),
-            format!("SortedSet<{}>", display_resolved_type(value)),
-            match method {
-                "union" => "Returns a sorted set containing values from either set.",
-                "intersect" => "Returns a sorted set containing values present in both sets.",
-                "difference" => "Returns a sorted set containing values absent from the other set.",
-                _ => unreachable!(),
-            },
-        ),
-        (ResolvedType::PriorityQueue(value), "push") => (
-            format!("{} $value", display_resolved_type(value)),
-            "void".to_string(),
-            "Adds a value to this writable min-priority queue.",
-        ),
-        (ResolvedType::PriorityQueue(value), "pop") => (
-            String::new(),
-            display_nullable_resolved_type(value),
-            "Removes and returns the minimum value, or `null` when the queue is empty.",
-        ),
-        (ResolvedType::Deque(value), "pushFront" | "pushBack") => (
-            format!("{} $value", display_resolved_type(value)),
-            "void".to_string(),
-            "Adds a value at the selected end of this writable deque.",
-        ),
-        (ResolvedType::Deque(value), "popFront" | "popBack") => (
-            String::new(),
-            display_nullable_resolved_type(value),
-            "Removes and returns the value at the selected end, or `null` when the deque is empty.",
-        ),
-        (
-            ResolvedType::List(_)
-            | ResolvedType::Dictionary(_, _)
-            | ResolvedType::Set(_)
-            | ResolvedType::SortedDictionary(_, _)
-            | ResolvedType::SortedSet(_)
-            | ResolvedType::PriorityQueue(_)
-            | ResolvedType::Deque(_),
-            "clear",
-        ) => (
-            String::new(),
-            "void".to_string(),
-            "Empties this writable collection in place while preserving the collection for reuse.",
-        ),
-        _ => return None,
-    };
-    Some((parameters, return_type, documentation))
-}
-
-fn collection_property(receiver: &ResolvedType, property: &str) -> Option<&'static str> {
-    let collection = collection_receiver_type(receiver);
-    match (collection, property) {
-        (
-            ResolvedType::List(_)
-            | ResolvedType::Dictionary(_, _)
-            | ResolvedType::Set(_)
-            | ResolvedType::SortedDictionary(_, _)
-            | ResolvedType::SortedSet(_)
-            | ResolvedType::PriorityQueue(_)
-            | ResolvedType::Deque(_),
-            "count",
-        ) => Some("The number of values currently stored in this collection."),
-        (
-            ResolvedType::List(_)
-            | ResolvedType::Dictionary(_, _)
-            | ResolvedType::Set(_)
-            | ResolvedType::SortedDictionary(_, _)
-            | ResolvedType::SortedSet(_)
-            | ResolvedType::PriorityQueue(_)
-            | ResolvedType::Deque(_),
-            "isEmpty",
-        ) => Some("Reports whether this collection contains no values."),
-        (ResolvedType::List(_) | ResolvedType::Set(_) | ResolvedType::SortedSet(_), "first") => {
-            Some("The first value in collection iteration order, or `null` when empty.")
-        }
-        (ResolvedType::List(_) | ResolvedType::Set(_) | ResolvedType::SortedSet(_), "last") => {
-            Some("The last value in collection iteration order, or `null` when empty.")
-        }
-        (ResolvedType::Dictionary(_, _) | ResolvedType::SortedDictionary(_, _), "keys") => {
-            Some("A readonly projection of this dictionary's keys.")
-        }
-        (ResolvedType::Dictionary(_, _) | ResolvedType::SortedDictionary(_, _), "values") => {
-            Some("A readonly projection of this dictionary's values.")
-        }
-        (ResolvedType::PriorityQueue(_), "peek") => {
-            Some("The minimum value without removing it, or `null` when empty.")
-        }
-        (ResolvedType::Deque(_), "peekFront") => {
-            Some("The front value without removing it, or `null` when empty.")
-        }
-        (ResolvedType::Deque(_), "peekBack") => {
-            Some("The back value without removing it, or `null` when empty.")
-        }
-        _ => None,
-    }
 }
 
 fn collection_receiver_type(receiver: &ResolvedType) -> &ResolvedType {
@@ -8377,7 +8424,7 @@ fn attribute_application_documentation(application: &AttributeApplication) -> St
     let meaning = match (name, effect) {
         (_, Some(effect)) => effect,
         ("PHPExport", None) => {
-            "**Metadata Only**\n\n**No Runtime Reflection**\n\n**Bridge Semantics Land In Stage 41**"
+            "**Metadata Only**\n\n**No Runtime Reflection**\n\n**The Bridge To PHP Is Not Available Yet**"
         }
         (_, None) => "**Metadata Only**\n\n**No Runtime Reflection**",
     };
@@ -9279,6 +9326,34 @@ fn find_variable_span(tokens: &[Token], span: Span, name: &str) -> Option<Span> 
     tokens_in_span(tokens, span)
         .find(|token| matches!(&token.kind, TokenKind::Variable(variable) if variable == name))
         .map(|token| token.span.in_expansion(span.expansion))
+}
+
+/// Whether the identifier at `index` stands where a type is written, and
+/// names no member, declaration, namespace or argument.
+fn names_a_type(tokens: &[Token], index: usize) -> bool {
+    let kind = |index: Option<usize>| index.and_then(|index| tokens.get(index)).map(|t| &t.kind);
+    let before = kind(index.checked_sub(1));
+    let after = kind(Some(index + 1));
+    let names_other = matches!(
+        before,
+        Some(
+            TokenKind::Arrow
+                | TokenKind::QuestionArrow
+                | TokenKind::DoubleColon
+                | TokenKind::Backslash
+                | TokenKind::Function
+                | TokenKind::Const
+                | TokenKind::Case
+        )
+    );
+    let argument = matches!(before, Some(TokenKind::LeftParen | TokenKind::Comma))
+        && matches!(after, Some(TokenKind::Colon));
+    !names_other
+        && !argument
+        && !matches!(
+            after,
+            Some(TokenKind::Backslash | TokenKind::LeftParen | TokenKind::Equals)
+        )
 }
 
 fn identifier_is(token: &Token, name: &str) -> bool {
@@ -12325,11 +12400,13 @@ trait Inspection<T> {
             .diagnostics()
             .iter()
             .any(|finding| finding.code == "E0778"));
-        for needle in ["T implements R<List<U>>", "Missing implements R<T>"] {
-            assert!(rejected
-                .declaration_span_at_offset(invalid.find(needle).unwrap())
-                .is_none());
-        }
+        assert_eq!(
+            rejected.declaration_span_at_offset(invalid.find("T implements R<List<U>>").unwrap()),
+            Some(Span::new(owner, owner + 1))
+        );
+        assert!(rejected
+            .declaration_span_at_offset(invalid.find("Missing implements R<T>").unwrap())
+            .is_none());
     }
 
     #[test]
@@ -13949,7 +14026,7 @@ function main(): void
             .iter()
             .map(|completion| completion.label.as_str())
             .collect::<HashSet<_>>();
-        assert_eq!(labels, HashSet::from(["map", "filter", "reduce"]));
+        assert!(labels.is_superset(&HashSet::from(["map", "filter", "reduce", "contains"])));
         for (label, expected) in [
             (
                 "map",

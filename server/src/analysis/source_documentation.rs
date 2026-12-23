@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use doriac::ast::{ClassMember, FunctionDecl, FunctionLinkage, Item, Program};
+use doriac::ast::{ClassMember, DocComment, FunctionDecl, FunctionLinkage, Item, Program};
 use doriac::source::Span;
 
 /// The sections of one documentation comment. A tag begins a line and its
@@ -22,6 +22,14 @@ impl SourceDocumentation {
     /// The comment that ends immediately before `declaration_start`.
     pub(super) fn before(text: &str, declaration_start: usize) -> Self {
         Self::comment_before(text, declaration_start)
+            .map(Self::parse)
+            .unwrap_or_default()
+    }
+
+    /// The comment `program` attaches to a declaration, in `text`.
+    pub(super) fn of(text: &str, comment: &DocComment) -> Self {
+        text.get(comment.span.start..comment.span.end)
+            .and_then(|comment| comment.strip_prefix("/**")?.strip_suffix("*/"))
             .map(Self::parse)
             .unwrap_or_default()
     }

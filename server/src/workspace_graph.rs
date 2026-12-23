@@ -154,10 +154,11 @@ pub(crate) fn analyze_open_graph(
     let presentation = Arc::new(CallablePresentation::new(
         &analysis.semantic_info,
         graph.sources.values().map(|source| {
-            analysis
+            let program = analysis
                 .authored_sources
                 .get(&source.identity.0)
-                .unwrap_or(&source.authored)
+                .unwrap_or(&source.authored);
+            (program, source.source.text.as_str())
         }),
     ));
     let mut documents = HashMap::new();
@@ -293,10 +294,11 @@ pub(crate) fn analyze_project_graph(
     let presentation = Arc::new(CallablePresentation::new(
         &analysis.semantic_info,
         graph.sources.values().map(|source| {
-            analysis
+            let program = analysis
                 .authored_sources
                 .get(&source.identity.0)
-                .unwrap_or(&source.authored)
+                .unwrap_or(&source.authored);
+            (program, source.source.text.as_str())
         }),
     ));
     let mut documents = HashMap::new();
