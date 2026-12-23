@@ -126,6 +126,14 @@ fn a_trait_parameter_renames_with_the_calls_of_the_classes_that_use_it() {
 }
 
 #[test]
+fn a_call_inside_a_string_renames_by_its_name() {
+    assert_one_name(
+        "namespace Acme;\nfunction title(string $text): string { return $text; }\nclass Page { static function show(): string { return \"{title(\"Doria\")}\"; } }\n",
+        "namespace Acme;\nfunction run(): void { echo \"{title(\"a\")} and {Acme\\title(title(\"b\"))}\"; echo \"{Page::show()}\"; }\n",
+    );
+}
+
+#[test]
 fn a_captured_variable_renames_inside_the_closures_that_use_it() {
     assert_one_name(
         "namespace Acme;\nclass Page { string $name = \"Doria\"; }\n",

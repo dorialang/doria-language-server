@@ -162,3 +162,19 @@ fn completion_offers_and_describes_the_core_contracts() {
         assert!(item["documentation"].is_string(), "{item}");
     }
 }
+
+#[test]
+fn completion_offers_only_directive_keys_in_a_declare() {
+    let mut server = stage31_server(&["file:///workspace"]);
+    for source in ["declare(", "declare(uns"] {
+        open_stage31_document(&mut server, URI, source);
+        let completions = server.completion(Some(&params_at(URI, source, source.len())));
+        let labels = completions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["label"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["unsafe"], "{source}");
+    }
+}

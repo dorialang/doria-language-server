@@ -1331,6 +1331,7 @@ impl Server {
                 after_operand: true,
             }
             | CompletionContext::DeclarationName
+            | CompletionContext::DirectiveKey
             | CompletionContext::Continuation => CompletionNames::None,
         };
         let mut items = Vec::new();

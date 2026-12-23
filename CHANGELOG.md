@@ -20,6 +20,9 @@ This project follows the Doria toolchain CalVer.
   `__construct`, `__destruct`, the `message` of an error, a property that an
   interface requires, and a property or constructor parameter that overrides
   an inherited one.
+- Renaming a function or method that is called inside a string, as in
+  `"{title($page)}"`, changes only its name. It used to replace the whole call.
+- Completion inside `declare(` offers `unsafe`, the one setting it accepts.
 - Renaming a foreign function keeps the C function it calls. When the name was
   also the C symbol, the editor adds `#[LinkName("...")]` with that symbol.
 - Completion after `->` lists every member of arrays, `List`, `Dictionary`,
@@ -78,7 +81,7 @@ This project follows the Doria toolchain CalVer.
   unhighlighted and JetBrains split it into a number and a name. An
   exponent with no digits, such as `1e`
   or `1.5e-`, is shown as invalid, as the compiler rejects it.
-- Diagnostics follow compiler e65d312. The editor now checks:
+- Diagnostics follow compiler c322d11. The editor now checks:
   - unsafe code and foreign functions: `unsafe`, `extern "C"` blocks,
     foreign structs and unions, C-callable functions, `Doria\Std\Ffi` and
     `declare(unsafe: "deny");` (E0785 to E0809 and E0813 to E0817);
@@ -96,7 +99,9 @@ This project follows the Doria toolchain CalVer.
   - byte and array regions kept in a class property, in an enum case or in a
     collection, and what each of them borrows;
   - float literals with exponents, and L0001 for an exponent with no
-    digits.
+    digits;
+  - array and collection literals of values made by `from`, such as
+    `Money[] $prices = [Money::from(2)];`, which it accepts.
 - Diagnostics follow compiler 8d3c019: a `writable` foreach over a readonly
   collection reports E0201 in the editor, and a promoted constructor
   parameter may be `take writable` to own a writable property.

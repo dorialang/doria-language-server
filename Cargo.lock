@@ -222,7 +222,7 @@ dependencies = [
 [[package]]
 name = "doria-diagnostic-catalogue"
 version = "2026.3.1-canary"
-source = "git+https://github.com/dorialang/doria?rev=e65d31244ef6517f643f3300504771d8d2e310b1#e65d31244ef6517f643f3300504771d8d2e310b1"
+source = "git+https://github.com/dorialang/doria?rev=c322d11ad215b3f0c4fe93ed08d3adef1d92e819#c322d11ad215b3f0c4fe93ed08d3adef1d92e819"
 
 [[package]]
 name = "doria-language-server"
@@ -236,17 +236,17 @@ dependencies = [
 [[package]]
 name = "doria-process-launch"
 version = "2026.3.1-canary"
-source = "git+https://github.com/dorialang/doria?rev=e65d31244ef6517f643f3300504771d8d2e310b1#e65d31244ef6517f643f3300504771d8d2e310b1"
+source = "git+https://github.com/dorialang/doria?rev=c322d11ad215b3f0c4fe93ed08d3adef1d92e819#c322d11ad215b3f0c4fe93ed08d3adef1d92e819"
 
 [[package]]
 name = "doria-terminal"
 version = "2026.3.1-canary"
-source = "git+https://github.com/dorialang/doria?rev=e65d31244ef6517f643f3300504771d8d2e310b1#e65d31244ef6517f643f3300504771d8d2e310b1"
+source = "git+https://github.com/dorialang/doria?rev=c322d11ad215b3f0c4fe93ed08d3adef1d92e819#c322d11ad215b3f0c4fe93ed08d3adef1d92e819"
 
 [[package]]
 name = "doria-time"
 version = "2026.3.1-canary"
-source = "git+https://github.com/dorialang/doria?rev=e65d31244ef6517f643f3300504771d8d2e310b1#e65d31244ef6517f643f3300504771d8d2e310b1"
+source = "git+https://github.com/dorialang/doria?rev=c322d11ad215b3f0c4fe93ed08d3adef1d92e819#c322d11ad215b3f0c4fe93ed08d3adef1d92e819"
 dependencies = [
  "libc",
 ]
@@ -254,7 +254,7 @@ dependencies = [
 [[package]]
 name = "doria-unicode"
 version = "2026.3.1-canary"
-source = "git+https://github.com/dorialang/doria?rev=e65d31244ef6517f643f3300504771d8d2e310b1#e65d31244ef6517f643f3300504771d8d2e310b1"
+source = "git+https://github.com/dorialang/doria?rev=c322d11ad215b3f0c4fe93ed08d3adef1d92e819#c322d11ad215b3f0c4fe93ed08d3adef1d92e819"
 dependencies = [
  "icu_casemap",
  "icu_locale_core",
@@ -266,7 +266,7 @@ dependencies = [
 [[package]]
 name = "doriac"
 version = "2026.3.1-canary"
-source = "git+https://github.com/dorialang/doria?rev=e65d31244ef6517f643f3300504771d8d2e310b1#e65d31244ef6517f643f3300504771d8d2e310b1"
+source = "git+https://github.com/dorialang/doria?rev=c322d11ad215b3f0c4fe93ed08d3adef1d92e819#c322d11ad215b3f0c4fe93ed08d3adef1d92e819"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",

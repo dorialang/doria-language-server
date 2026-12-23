@@ -1,10 +1,9 @@
 //! Declarations written with `extern "C"`: foreign functions, C-callable
 //! functions, structs and unions.
 
-use std::collections::HashMap;
-
 use doriac::ast::{ForeignAggregateDecl, ForeignAggregateKind, ForeignFieldDecl, Item, Program};
 use doriac::attributes::AttributeTarget;
+use doriac::collections::HashMap;
 use doriac::foreign::{ForeignAggregateFacts, ForeignBinding, ForeignType, SystemCodeSource};
 use doriac::semantics::SemanticInfo;
 use doriac::source::{SourceId, Span};

@@ -178,7 +178,7 @@ impl SnapshotBuilder<'_> {
                 &signature,
                 call.receiver_mode,
                 &effects.required,
-                &HashMap::new(),
+                &CompilerMap::default(),
             );
             let mut docs = format!(
                 "{} on `{}`.",
@@ -239,7 +239,7 @@ pub(super) fn accessor_signature(
     signature: &CallableSignatureSemanticInfo,
     receiver: Option<ReceiverMode>,
     effects: &[ResolvedType],
-    bindings: &HashMap<String, ResolvedType>,
+    bindings: &CompilerMap<String, ResolvedType>,
 ) -> String {
     let display = |ty: &ResolvedType| {
         display_resolved_type(&doriac::types::substitute_resolved_type(ty, bindings))
@@ -288,7 +288,7 @@ pub(super) fn accessor_signature(
 pub(super) fn surface_documentation(
     name: &str,
     hooks: &doriac::semantics::composition::PropertyHooksSurface,
-    bindings: &HashMap<String, ResolvedType>,
+    bindings: &CompilerMap<String, ResolvedType>,
     backing_field: Option<&PropertyBackingField>,
 ) -> String {
     let mut sections = vec![storage_documentation(hooks.storage, backing_field)];

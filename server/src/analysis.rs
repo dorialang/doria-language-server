@@ -13,6 +13,7 @@ use doriac::attributes::{
     AttributeApplication, AttributeClassIdentity, AttributeClassSchema, AttributeSemanticInfo,
     AttributeTarget, AttributeValue, AttributeValueKind,
 };
+use doriac::collections::HashMap as CompilerMap;
 use doriac::diagnostics::{Diagnostic, DiagnosticSeverity, LabelRole};
 use doriac::enums::{EnumBackingType, EnumBackingValue};
 use doriac::lexer::{Token, TokenKind};
@@ -402,8 +403,8 @@ pub(crate) struct AnalysisSnapshot {
     composition_origins: Vec<doriac::trait_composition::EffectiveMemberOrigin>,
     composition_obligations: Vec<doriac::trait_composition::MethodObligation>,
     class_member_surfaces: Vec<ClassMemberSurface>,
-    class_member_availability: HashMap<Span, ClassMemberAvailability>,
-    property_backing_fields: HashMap<Span, doriac::property_hooks::PropertyBackingField>,
+    class_member_availability: CompilerMap<Span, ClassMemberAvailability>,
+    property_backing_fields: CompilerMap<Span, doriac::property_hooks::PropertyBackingField>,
     trait_adaptations: Vec<doriac::ast::TraitAdaptation>,
     trait_adaptation_surfaces: Vec<doriac::semantics::composition::TraitAdaptationSurface>,
     composition_rename: doriac::semantics::composition_rename::CompositionRenameFacts,
@@ -1830,7 +1831,7 @@ impl AnalysisSnapshot {
                     &candidate.generic_parameters,
                     &candidate.signature,
                     &candidate.checked_effects,
-                    &HashMap::new(),
+                    &CompilerMap::default(),
                     &self.presentation,
                 );
                 let mut documentation = callable_details_documentation(
@@ -2033,7 +2034,7 @@ impl AnalysisSnapshot {
         }
         let mut completion = class_surface_member_completion(
             member,
-            &HashMap::new(),
+            &CompilerMap::default(),
             self.property_backing_fields.get(&member.declaration),
             &self.presentation,
         );
@@ -5020,7 +5021,7 @@ impl<'a> SnapshotBuilder<'a> {
                         let doriac::semantics::GenericArgument::Type(ty) = argument;
                         (parameter.name.clone(), ty.clone())
                     })
-                    .collect::<HashMap<_, _>>()
+                    .collect::<CompilerMap<_, _>>()
             })
             .unwrap_or_default();
         let signature = interface_requirement_signature(requirement, &bindings, &self.presentation);
@@ -5309,7 +5310,7 @@ impl<'a> SnapshotBuilder<'a> {
         };
         let completion = class_surface_member_completion(
             member,
-            &HashMap::new(),
+            &CompilerMap::default(),
             info.property_backing_fields.get(&member.declaration),
             &self.presentation,
         );
@@ -7471,7 +7472,11 @@ fn interface_member_completions(
             } else {
                 2
             },
-            detail: interface_requirement_signature(requirement, &HashMap::new(), presentation),
+            detail: interface_requirement_signature(
+                requirement,
+                &CompilerMap::default(),
+                presentation,
+            ),
             documentation: Some(interface_requirement_documentation(
                 requirement,
                 presentation,
@@ -7516,7 +7521,7 @@ fn interface_has_message(fact: &InterfaceSpecializationFacts) -> bool {
 
 fn interface_requirement_signature(
     requirement: &RequirementFacts,
-    bindings: &HashMap<String, ResolvedType>,
+    bindings: &CompilerMap<String, ResolvedType>,
     presentation: &CallablePresentation,
 ) -> String {
     if let Some(kind) = requirement.accessor {
@@ -7561,7 +7566,7 @@ fn semantic_callable_signature(
     generic_parameters: &[doriac::ast::TypeParamDecl],
     signature: &CallableSignatureSemanticInfo,
     checked_effects: &[ResolvedType],
-    bindings: &HashMap<String, ResolvedType>,
+    bindings: &CompilerMap<String, ResolvedType>,
     presentation: &CallablePresentation,
 ) -> String {
     let display = |ty: &ResolvedType| {
@@ -7631,7 +7636,7 @@ fn semantic_callable_signature(
 
 fn class_surface_member_completion(
     member: &ClassMemberSurfaceEntry,
-    bindings: &HashMap<String, ResolvedType>,
+    bindings: &CompilerMap<String, ResolvedType>,
     backing_field: Option<&doriac::property_hooks::PropertyBackingField>,
     presentation: &CallablePresentation,
 ) -> SemanticCompletion {
